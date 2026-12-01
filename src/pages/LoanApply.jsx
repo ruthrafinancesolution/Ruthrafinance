@@ -40,7 +40,6 @@ import {
 import { calculateLoanValues, findLoanPreset, formatPresetLabel } from "../utils/loanCalculation";
 import { fileToStorableDataUrl } from "../utils/fileToStorableDataUrl";
 import { isValidNomineeRelation, normalizeNomineeRelation } from "../utils/nomineeRelationship";
-import { customerHasIssuedLoan, viewLoanPath } from "../utils/customerLoan";
 import {
   calculateLoanDueDate,
   resolveEmiStartDate,
@@ -498,23 +497,9 @@ export default function LoanApply() {
   }, []);
 
   useEffect(() => {
-    if (!customerHasIssuedLoan(customer)) return;
-    navigate(viewLoanPath(customer.customerId), { replace: true });
-  }, [customer, navigate]);
-
-  useEffect(() => {
     let active = true;
 
     async function resolveLoanId() {
-      const existingId = customer?.applicationId || customer?.loanId;
-      if (existingId) {
-        if (active) {
-          setLoanId(String(existingId));
-          setLoanIdLoading(false);
-        }
-        return;
-      }
-
       try {
         const nextId = await getNextLoanId();
         if (active) setLoanId(nextId);
@@ -525,7 +510,7 @@ export default function LoanApply() {
       }
     }
 
-    if (customer && !customerHasIssuedLoan(customer)) {
+    if (customer) {
       setLoanIdLoading(true);
       void resolveLoanId();
     }
@@ -838,16 +823,12 @@ export default function LoanApply() {
       return;
     }
 
-    if (customerHasIssuedLoan(customer)) {
-      navigate(viewLoanPath(customer.customerId), { replace: true });
-      return;
-    }
-
     setError("");
     setLoading(true);
 
     try {
       const wasApproved = String(customer.approvalStatus || "").toLowerCase() === "approved";
+      const isRepeatLoan = Boolean(customer.applicationId || customer.loanId);
 
       await upsertLoanApplication({
         customerId: customer.customerId,
@@ -905,8 +886,12 @@ export default function LoanApply() {
         rescheduleReason: customer.rescheduleReason || "",
       });
 
-      let approvalMessage = wasApproved ? "Loan updated." : "Loan saved and approved.";
-      if (!wasApproved) {
+      let approvalMessage = isRepeatLoan
+        ? "Loan request saved. Awaiting approval."
+        : wasApproved
+          ? "Loan updated."
+          : "Loan saved and approved.";
+      if (!wasApproved && !isRepeatLoan) {
         try {
           await approveLoanApplication(loanId);
         } catch (approveError) {

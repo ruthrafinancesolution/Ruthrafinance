@@ -3,6 +3,7 @@ import { getCollectionIntervalDays, normalizeCollectionFrequency } from "./loanT
 import { resolveCustomerCenterDisplay } from "./centerDisplay.js";
 import { getCenterMatchLabels } from "./employeeScope.js";
 import { isActiveCustomerRecord } from "./recordFlags.js";
+import { isLoanFullyCompleted, paidAmountForLoan } from "./loanCompletion.js";
 
 const LOAN_MERGE_FIELDS = [
   "applicationId",
@@ -157,7 +158,7 @@ export function isCollectionEligibleCustomer(customer) {
   return hasValidLoanForCollection(customer);
 }
 
-export function prepareCustomersForCollectionReport(customers = [], loanApplications = []) {
+export function prepareCustomersForCollectionReport(customers = [], loanApplications = [], entries = []) {
   const merged = mergeCustomersWithLoanApplications(customers, loanApplications);
   const knownIds = new Set(merged.map((customer) => customer.customerId).filter(Boolean));
 
@@ -173,7 +174,27 @@ export function prepareCustomersForCollectionReport(customers = [], loanApplicat
     });
   });
 
-  return merged.map(enrichCustomerForCollection).filter(isCollectionEligibleCustomer);
+  const loansByCustomer = new Map();
+  loanApplications.forEach((application) => {
+    const customerId = String(application?.customerId || "");
+    if (!customerId) return;
+    const loans = loansByCustomer.get(customerId) || [];
+    loans.push(application);
+    loansByCustomer.set(customerId, loans);
+  });
+
+  return merged
+    .map(enrichCustomerForCollection)
+    .filter((customer) => {
+      if (!isCollectionEligibleCustomer(customer)) return false;
+      const customerId = String(customer.customerId || "");
+      const loanId = String(customer.applicationId || customer.loanId || "");
+      const loans = loansByCustomer.get(customerId) || [];
+      const currentLoan = loans.find((loan) => String(loan.applicationId || loan.id || "") === loanId) || customer;
+      if (String(currentLoan.approvalStatus || "").toLowerCase() !== "approved") return false;
+      const paid = paidAmountForLoan(currentLoan, loans.length ? loans : [currentLoan], entries);
+      return !isLoanFullyCompleted(currentLoan, paid);
+    });
 }
 
 export function customerMatchesEmployeeCenters(customer, assignedCenter, allCenters) {

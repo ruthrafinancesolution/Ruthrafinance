@@ -292,8 +292,8 @@ export default function CollectionReportPanel() {
   }, []);
 
   const collectionEligibleCustomers = useMemo(
-    () => prepareCustomersForCollectionReport(customers, loanApplications),
-    [customers, loanApplications]
+    () => prepareCustomersForCollectionReport(customers, loanApplications, entries),
+    [customers, entries, loanApplications]
   );
 
   const allCenters = useMemo(() => loadLoanCenters(), [centersRevision]);

@@ -49,6 +49,7 @@ import {
 import { loadLoanCenters } from "../constants/dayCenters.js";
 import { formatSequentialLoanId, generateLoanRequestId, maxSequentialLoanNumber } from "../utils/loanIds.js";
 import { normalizeCollectionFrequency } from "../utils/loanTimelineDates.js";
+import { isLoanFullyCompleted, paidAmountForLoan } from "../utils/loanCompletion.js";
 import { preserveCustomerDocumentDataUrls } from "../utils/customerDocumentAttachments.js";
 import {
   employeeLoginEmail,
@@ -424,6 +425,30 @@ export async function getNextLoanId() {
   ].filter(Boolean);
 
   return formatSequentialLoanId(maxSequentialLoanNumber(loanIds) + 1);
+}
+
+async function customerHasOutstandingLoan(customerId, excludeApplicationId = "") {
+  const normalizedCustomerId = normalizeText(customerId);
+  const [customerSnap, applicationsSnap, entriesSnap] = await Promise.all([
+    getDoc(doc(db, "customers", normalizedCustomerId)),
+    getDocs(query(collection(db, "loanApplications"), where("customerId", "==", normalizedCustomerId))),
+    getDocs(query(collection(db, "customerAmounts"), where("customerId", "==", normalizedCustomerId))),
+  ]);
+  const loans = applicationsSnap.docs
+    .map((loanDoc) => ({ id: loanDoc.id, ...loanDoc.data() }))
+    .filter((loan) => String(loan.applicationId || loan.id || "") !== String(excludeApplicationId || ""));
+  const customerLoan = customerSnap.exists() ? customerSnap.data() : null;
+  const customerLoanId = String(customerLoan?.applicationId || customerLoan?.loanId || "");
+  if (
+    customerLoan &&
+    customerLoanId &&
+    customerLoanId !== String(excludeApplicationId || "") &&
+    !loans.some((loan) => String(loan.applicationId || loan.id || "") === customerLoanId)
+  ) {
+    loans.push(customerLoan);
+  }
+  const entries = entriesSnap.docs.map((entryDoc) => entryDoc.data());
+  return loans.some((loan) => !isLoanFullyCompleted(loan, paidAmountForLoan(loan, loans, entries)));
 }
 
 function makeNotificationId() {
@@ -2101,14 +2126,11 @@ export async function upsertLoanApplication({
   const priorPrincipal = prior ? Math.round(Number(prior.loanAmount || 0)) : 0;
   const priorApplicationId = prior ? String(prior.applicationId || "") : "";
   const priorPayable = prior ? Number(prior.totalPayable || 0) : 0;
-  if (
-    priorApplicationId &&
-    priorPrincipal > 0 &&
-    priorPayable > 0 &&
-    priorApplicationId !== record.applicationId
-  ) {
+  if (priorApplicationId && priorPrincipal > 0 && priorPayable > 0 && priorApplicationId !== record.applicationId &&
+      await customerHasOutstandingLoan(record.customerId, record.applicationId)) {
     throw new Error("This customer already has a loan.");
   }
+  const isRepeatLoan = Boolean(priorApplicationId && priorApplicationId !== record.applicationId && !applicationSnap.exists());
   const principalDelta = newPrincipal - priorPrincipal;
 
   if (prior) {
@@ -2121,6 +2143,11 @@ export async function upsertLoanApplication({
     if (priorApp.loanApprovedAt != null) record.loanApprovedAt = priorApp.loanApprovedAt;
   }
 
+  if (isRepeatLoan) {
+    record.approvalStatus = "pending";
+    record.loanApprovedAt = null;
+  }
+
   const effectiveStatus = String(record.approvalStatus || "").trim().toLowerCase();
   if (effectiveStatus === "approved" && principalDelta > 0) {
     const { balance } = await fetchLedgerWalletBalanceAndRows();
@@ -2131,8 +2158,12 @@ export async function upsertLoanApplication({
     }
   }
 
+  const customerRecord = isRepeatLoan
+    ? { ...record, approvalStatus: prior.approvalStatus || "approved", loanApprovedAt: prior.loanApprovedAt ?? null }
+    : record;
+
   if (customerSnap.exists()) {
-    await updateDoc(customerRef, record);
+    await updateDoc(customerRef, customerRecord);
   } else {
     await setDoc(customerRef, record);
   }
@@ -3136,9 +3167,7 @@ export async function createLoanRequest({
     throw new Error("This customer is not approved yet. Wait for admin approval before applying for a loan.");
   }
 
-  const activeLoanAmount = Number(customer.loanAmount || 0);
-  const activeTotalPayable = Number(customer.totalPayable || 0);
-  if (activeLoanAmount > 0 && activeTotalPayable > 0 && String(customer.applicationId || customer.loanId || "").trim()) {
+  if (await customerHasOutstandingLoan(normalizedCustomerId)) {
     throw new Error("This customer already has a loan.");
   }
 

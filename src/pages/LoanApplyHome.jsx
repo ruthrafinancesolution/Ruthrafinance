@@ -683,13 +683,13 @@ export default function LoanApplyHome() {
                     <button
                       type="button"
                       onClick={() =>
-                        customerHasIssuedLoan(row.customer)
+                        customerHasIssuedLoan(row.customer) && Number(row.pendingAmount || 0) > 0
                           ? goToViewLoan(row.customer.customerId)
                           : goToLoanForm(row.customer.customerId)
                       }
                       className="loan-apply-action-btn"
                     >
-                      {customerHasIssuedLoan(row.customer) ? "View loan" : "Apply loan"}
+                      {customerHasIssuedLoan(row.customer) && Number(row.pendingAmount || 0) > 0 ? "View loan" : "Apply loan"}
                     </button>
                   </div>
                 ))}
