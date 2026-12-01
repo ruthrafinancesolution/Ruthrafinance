@@ -158,8 +158,21 @@ export function isCollectionEligibleCustomer(customer) {
   return hasValidLoanForCollection(customer);
 }
 
+/** Resolves the customer's current loan without merging repayment fields from another loan. */
+export function currentLoanForCustomer(customer, loanApplications = []) {
+  const customerId = String(customer?.customerId || customer?.id || "");
+  const loans = (loanApplications || []).filter((loan) => String(loan?.customerId || "") === customerId);
+  const currentId = String(customer?.applicationId || customer?.loanId || "");
+  const current = loans.find((loan) => String(loan?.applicationId || loan?.id || "") === currentId);
+  if (current) return current;
+  return [...loans].sort((left, right) => String(right.submittedAt || "").localeCompare(String(left.submittedAt || "")))[0] || customer;
+}
+
 export function prepareCustomersForCollectionReport(customers = [], loanApplications = [], entries = []) {
-  const merged = mergeCustomersWithLoanApplications(customers, loanApplications);
+  const merged = customers.map((customer) => {
+    const currentLoan = currentLoanForCustomer(customer, loanApplications);
+    return { ...customer, ...currentLoan, customerId: customer.customerId || currentLoan.customerId };
+  });
   const knownIds = new Set(merged.map((customer) => customer.customerId).filter(Boolean));
 
   loanApplications.forEach((application) => {

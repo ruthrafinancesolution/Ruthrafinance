@@ -18,9 +18,11 @@ import {
   getEmployeeAssignedCenters,
 } from "../../utils/employeeManagement";
 import {
+  currentLoanForCustomer,
   enrichCustomerForCollection,
   prepareCustomersForCollectionReport,
 } from "../../utils/collectionCustomerUtils";
+import { entriesForLoan } from "../../utils/loanCompletion.js";
 import { NO_SUB_CENTER_LABEL, resolveCustomerCenterDisplay } from "../../utils/centerDisplay";
 import {
   collectionReportCellBgClass,
@@ -409,7 +411,14 @@ export default function CollectionReportPanel() {
       })
       .flatMap((customer) => {
         const allCustomerEntries = entriesByCustomerId.get(customer.customerId) || [];
-        const latestPaid = allCustomerEntries
+        const customerLoans = loanApplications.filter((loan) => loan.customerId === customer.customerId);
+        const currentLoan = currentLoanForCustomer(customer, customerLoans);
+        const currentLoanEntries = entriesForLoan(
+          currentLoan,
+          customerLoans.length ? customerLoans : [currentLoan],
+          allCustomerEntries
+        );
+        const latestPaid = currentLoanEntries
           .filter((entry) => String(entry.approvalStatus || "").toLowerCase() === "approved")
           .sort((a, b) => String(b.collectionDate || "").localeCompare(String(a.collectionDate || "")))[0];
         const rowEmployee =
@@ -417,7 +426,7 @@ export default function CollectionReportPanel() {
         const { dayCenter, subCenter } = resolveCustomerCenterDisplay(customer, allCenters);
         return buildCollectionReportRowsForCustomer(
           enrichCustomerForCollection(customer),
-          allCustomerEntries,
+          currentLoanEntries,
           {
             dayCenter,
             subCenter,
@@ -445,6 +454,7 @@ export default function CollectionReportPanel() {
     search,
     selectedEmployee,
     employees,
+    loanApplications,
   ]);
 
   const stats = useMemo(() => {
@@ -525,6 +535,7 @@ export default function CollectionReportPanel() {
       await recordApprovedCollectionEntry({
         customerId,
         customerName: customer.customerName,
+        applicationId: customer.applicationId || customer.loanId || "",
         amount,
         collectionStatus,
         collectorName: profile?.displayName || profile?.email || "Admin",

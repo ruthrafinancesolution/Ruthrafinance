@@ -1,16 +1,17 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { CalendarDays, Search, UsersRound } from "lucide-react";
+import { Search } from "lucide-react";
 import AdminLayout from "../components/dashboard/AdminLayout";
 import CustomerApprovalsPanel from "../components/loan/CustomerApprovalsPanel";
 import LoanCompletedPanel from "../components/loan/LoanCompletedPanel";
 import LoanRequestsPanel from "../components/loan/LoanRequestsPanel";
 import { useLoanDataSync } from "../context/LoanDataSyncContext";
 import { DEFAULT_DAY_CENTERS, loadLoanCenters } from "../constants/dayCenters";
-import { mergeCustomersWithLoanApplications } from "../utils/collectionCustomerUtils";
+import { currentLoanForCustomer, mergeCustomersWithLoanApplications } from "../utils/collectionCustomerUtils";
 import { enrichCustomerForCollection, hasAppliedForLoan, hasValidLoanForCollection } from "../utils/customerSheets";
 import { isActiveCustomerRecord, isRecordDeleted } from "../utils/recordFlags";
-import { customerHasIssuedLoan, viewLoanPath } from "../utils/customerLoan";
+import { viewLoanPath } from "../utils/customerLoan";
+import { isLoanFullyCompleted, paidAmountForLoan } from "../utils/loanCompletion";
 
 const defaultCenters = DEFAULT_DAY_CENTERS;
 const RECENT_LOAN_LOOKBACK_DAYS = 2;
@@ -57,12 +58,9 @@ function customerHasExistingLoan(customer, application, enriched) {
   return status === "approved" && loanAmount > 0;
 }
 
-function resolveCustomerLoanDisplay(customer, loanApplicationByCustomerId, collectedAmountByCustomer) {
-  const application = loanApplicationByCustomerId.get(customer?.customerId) || null;
-  const merged = application
-    ? mergeCustomersWithLoanApplications([customer], [application])[0]
-    : customer;
-  const enriched = enrichCustomerForCollection(merged);
+function resolveCustomerLoanDisplay(customer, customerLoans, entries) {
+  const application = currentLoanForCustomer(customer, customerLoans);
+  const enriched = enrichCustomerForCollection({ ...customer, ...application });
   const hasLoan = customerHasExistingLoan(customer, application, enriched);
 
   const loanId =
@@ -81,11 +79,13 @@ function resolveCustomerLoanDisplay(customer, loanApplicationByCustomerId, colle
   const repaymentTarget =
     totalPayable > 0 ? totalPayable : loanWeeks > 0 && weeklyDue > 0 ? weeklyDue * loanWeeks : loanAmount;
 
-  const collected = Number(collectedAmountByCustomer.get(customer.customerId) || 0);
+  const collected = paidAmountForLoan(application, customerLoans.length ? customerLoans : [application], entries);
   const pendingAmount =
     hasLoan && repaymentTarget > 0 ? Math.max(repaymentTarget - collected, 0) : null;
+  const approved = String(application?.approvalStatus || "").toLowerCase() === "approved";
+  const completed = hasLoan && isLoanFullyCompleted(application, collected);
 
-  return { hasLoan, loanId, loanAmount, pendingAmount };
+  return { hasLoan, loanId, loanAmount, pendingAmount, canApply: !hasLoan || (approved && completed) };
 }
 
 function formatCurrency(value) {
@@ -384,15 +384,14 @@ export default function LoanApplyHome() {
     });
   }, [centerCustomers, searchTerm]);
 
-  const loanApplicationByCustomerId = useMemo(() => {
+  const loanApplicationsByCustomerId = useMemo(() => {
     const map = new Map();
     loanApplications.forEach((application) => {
       const customerId = application?.customerId;
       if (!customerId) return;
-      const existing = map.get(customerId);
-      if (!existing || String(application.submittedAt || "") > String(existing.submittedAt || "")) {
-        map.set(customerId, application);
-      }
+      const list = map.get(customerId) || [];
+      list.push(application);
+      map.set(customerId, list);
     });
     return map;
   }, [loanApplications]);
@@ -402,9 +401,13 @@ export default function LoanApplyHome() {
       filteredCustomers.map((customer) => ({
         customer,
         profile: getRepaymentProfile(customer.customerId),
-        ...resolveCustomerLoanDisplay(customer, loanApplicationByCustomerId, collectedAmountByCustomer),
+        ...resolveCustomerLoanDisplay(
+          customer,
+          loanApplicationsByCustomerId.get(customer.customerId) || [],
+          entries.filter((entry) => entry.customerId === customer.customerId)
+        ),
       })),
-    [collectedAmountByCustomer, filteredCustomers, loanApplicationByCustomerId, repaymentByCustomer]
+    [entries, filteredCustomers, loanApplicationsByCustomerId, repaymentByCustomer]
   );
 
   const goToLoanForm = (customerId) => {
@@ -683,13 +686,13 @@ export default function LoanApplyHome() {
                     <button
                       type="button"
                       onClick={() =>
-                        customerHasIssuedLoan(row.customer) && Number(row.pendingAmount || 0) > 0
+                        !row.canApply
                           ? goToViewLoan(row.customer.customerId)
                           : goToLoanForm(row.customer.customerId)
                       }
                       className="loan-apply-action-btn"
                     >
-                      {customerHasIssuedLoan(row.customer) && Number(row.pendingAmount || 0) > 0 ? "View loan" : "Apply loan"}
+                      {row.canApply ? "Apply new loan" : "View loan"}
                     </button>
                   </div>
                 ))}
