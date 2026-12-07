@@ -18,7 +18,6 @@ import {
   getEmployeeAssignedCenters,
 } from "../../utils/employeeManagement";
 import {
-  currentLoanForCustomer,
   enrichCustomerForCollection,
   prepareCustomersForCollectionReport,
 } from "../../utils/collectionCustomerUtils";
@@ -161,7 +160,7 @@ function downloadReportRowsCsv(rows, paidState, stamp = reportDateStamp()) {
         if (column.key === "entry") {
           const entryKey =
             row.installmentNumber != null
-              ? makePaidEntryKey(row.customerId, row.installmentNumber)
+              ? makePaidEntryKey(row.customerId, row.installmentNumber, row.applicationId)
               : "";
           return escape(entryKey ? paidState.drafts[entryKey] ?? "" : "");
         }
@@ -346,6 +345,18 @@ export default function CollectionReportPanel() {
     return map;
   }, [entries]);
 
+  const loansByCustomerId = useMemo(() => {
+    const map = new Map();
+    loanApplications.forEach((loan) => {
+      const customerId = String(loan?.customerId || "");
+      if (!customerId) return;
+      const loans = map.get(customerId) || [];
+      loans.push(loan);
+      map.set(customerId, loans);
+    });
+    return map;
+  }, [loanApplications]);
+
   const scopedCustomers = useMemo(() => {
     if (isEmployeeUser && loggedInEmployee) {
       return getCollectionCustomersForEmployeeCenters(collectionEligibleCustomers, loggedInEmployee, allCenters);
@@ -411,8 +422,8 @@ export default function CollectionReportPanel() {
       })
       .flatMap((customer) => {
         const allCustomerEntries = entriesByCustomerId.get(customer.customerId) || [];
-        const customerLoans = loanApplications.filter((loan) => loan.customerId === customer.customerId);
-        const currentLoan = currentLoanForCustomer(customer, customerLoans);
+        const customerLoans = loansByCustomerId.get(String(customer.customerId || "")) || [];
+        const currentLoan = customer;
         const currentLoanEntries = entriesForLoan(
           currentLoan,
           customerLoans.length ? customerLoans : [currentLoan],
@@ -454,24 +465,48 @@ export default function CollectionReportPanel() {
     search,
     selectedEmployee,
     employees,
-    loanApplications,
+    loansByCustomerId,
   ]);
 
   const stats = useMemo(() => {
-    const customerIds = new Set(reportRows.map((row) => row.customerId));
+    const eligibleLoansByKey = new Map();
+    scopedCustomers.forEach((customer) => {
+      const customerId = String(customer.customerId || "");
+      const applicationId = String(customer.applicationId || customer.loanId || "");
+      if (customerId && applicationId) {
+        eligibleLoansByKey.set(`${customerId}::${applicationId}`, customer);
+      }
+    });
+
+    const displayedLoans = new Map();
+    reportRows.forEach((row) => {
+      const customerId = String(row.customerId || "");
+      const applicationId = String(row.applicationId || "");
+      const loan = eligibleLoansByKey.get(`${customerId}::${applicationId}`);
+      if (loan) displayedLoans.set(`${customerId}::${applicationId}`, loan);
+    });
     let totalCollected = 0;
     let pendingCollection = 0;
 
-    entries.forEach((entry) => {
-      if (!customerIds.has(entry.customerId)) return;
-      if (selectedEmployee && !employeeMatchesCollector(selectedEmployee, entry)) return;
-      const amount = Number(entry.amount || 0);
-      const approved = String(entry.approvalStatus || "").toLowerCase() === "approved";
-      if (approved) {
-        totalCollected += amount;
-      } else {
-        pendingCollection += amount;
-      }
+    displayedLoans.forEach((loan) => {
+      const customerId = String(loan.customerId || "");
+      const customerLoans = loansByCustomerId.get(customerId) || [];
+      const loanEntries = entriesForLoan(
+        loan,
+        customerLoans.length ? customerLoans : [loan],
+        entriesByCustomerId.get(customerId) || []
+      );
+
+      loanEntries.forEach((entry) => {
+        if (selectedEmployee && !employeeMatchesCollector(selectedEmployee, entry)) return;
+        const amount = Number(entry.amount || 0);
+        const approved = String(entry.approvalStatus || "").toLowerCase() === "approved";
+        if (approved) {
+          totalCollected += amount;
+        } else {
+          pendingCollection += amount;
+        }
+      });
     });
 
     reportRows.forEach((row) => {
@@ -490,7 +525,7 @@ export default function CollectionReportPanel() {
       pendingCustomers,
       pendingCollection,
     };
-  }, [entries, reportRows, selectedEmployee]);
+  }, [entriesByCustomerId, loansByCustomerId, reportRows, scopedCustomers, selectedEmployee]);
 
   useEffect(() => {
     setSubCenterFilter("All");
@@ -524,8 +559,10 @@ export default function CollectionReportPanel() {
       const amount = Math.round(Number(incrementAmount || 0));
       if (amount <= 0) return;
 
-      const { customerId } = parsePaidEntryKey(entryKey);
-      const customer = customers.find((item) => item.customerId === customerId);
+      const { customerId, applicationId } = parsePaidEntryKey(entryKey);
+      const customer = collectionEligibleCustomers.find(
+        (item) => String(item.customerId || "") === customerId && String(item.applicationId || item.loanId || "") === applicationId
+      );
       if (!customer) return;
 
       const installmentDue = Number(customer.weeklyDue || customer.emiAmount || 0);
@@ -543,7 +580,7 @@ export default function CollectionReportPanel() {
         note: "Recorded from collection report",
       });
     },
-    [customers, profile?.displayName, profile?.email, profile?.role, user?.uid]
+    [collectionEligibleCustomers, profile?.displayName, profile?.email, profile?.role, user?.uid]
   );
 
   const commitPaidAmountEntry = useCallback(
@@ -566,7 +603,7 @@ export default function CollectionReportPanel() {
     commitPaidAmountEntry(entryKey);
     const nextRow = reportRows[rowIndex + 1];
     if (nextRow?.installmentNumber) {
-      const nextKey = makePaidEntryKey(nextRow.customerId, nextRow.installmentNumber);
+      const nextKey = makePaidEntryKey(nextRow.customerId, nextRow.installmentNumber, nextRow.applicationId);
       const nextInput = paidInputRefs.current[nextKey];
       nextInput?.focus();
       nextInput?.select();
@@ -968,7 +1005,7 @@ export default function CollectionReportPanel() {
                       if (column.input) {
                         const entryKey =
                           row.installmentNumber != null
-                            ? makePaidEntryKey(row.customerId, row.installmentNumber)
+                            ? makePaidEntryKey(row.customerId, row.installmentNumber, row.applicationId)
                             : "";
                         const draftValue = entryKey ? (paidState.drafts[entryKey] ?? "") : "";
 

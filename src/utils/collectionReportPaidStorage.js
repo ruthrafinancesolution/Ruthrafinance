@@ -11,14 +11,22 @@ export function sanitizePaidAmount(value) {
   return String(amount);
 }
 
-export function makePaidEntryKey(customerId, installmentNumber) {
-  return `${customerId}::${installmentNumber}`;
+export function makePaidEntryKey(customerId, installmentNumber, applicationId = "") {
+  const loanId = String(applicationId || "").trim();
+  return loanId
+    ? `${customerId}::${loanId}::${installmentNumber}`
+    : `${customerId}::${installmentNumber}`;
 }
 
 export function parsePaidEntryKey(key) {
-  const [customerId, installment] = String(key || "").split("::");
+  const parts = String(key || "").split("::");
+  const hasLoanId = parts.length >= 3;
+  const [customerId, applicationId, installment] = hasLoanId
+    ? parts
+    : [parts[0], "", parts[1]];
   return {
     customerId: customerId || "",
+    applicationId: applicationId || "",
     installmentNumber: Number(installment) || 0,
   };
 }
@@ -121,11 +129,12 @@ export function saveCollectionReportPaidEntries(entries) {
   saveCollectionReportPaidState({ drafts: {}, committed });
 }
 
-export function getCommittedPaymentsForCustomer(customerId, paidState) {
+export function getCommittedPaymentsForCustomer(customerId, paidState, applicationId = "") {
   const map = new Map();
   Object.entries(paidState?.committed || {}).forEach(([key, record]) => {
     const parsed = parsePaidEntryKey(key);
     if (parsed.customerId !== customerId) return;
+    if (applicationId && parsed.applicationId !== applicationId) return;
     const amount = sanitizePaidAmount(record?.amount);
     if (!amount || !parsed.installmentNumber) return;
     map.set(parsed.installmentNumber, {

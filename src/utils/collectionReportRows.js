@@ -44,11 +44,11 @@ export function resolveCurrentTenurePayment(customer, customerEntries, calendarC
   return { isPaid, isPartial, paidAmount };
 }
 
-function getInstallmentManualAmounts(customerId, installmentNumber, paidState) {
+function getInstallmentManualAmounts(customerId, installmentNumber, paidState, applicationId = "") {
   if (!customerId || installmentNumber == null) {
     return { committed: 0, draft: 0, entryKey: "" };
   }
-  const entryKey = makePaidEntryKey(customerId, installmentNumber);
+  const entryKey = makePaidEntryKey(customerId, installmentNumber, applicationId);
   return {
     entryKey,
     committed: Number(getCommittedPaidAmount(entryKey, paidState) || 0),
@@ -60,8 +60,14 @@ function getInstallmentManualAmounts(customerId, installmentNumber, paidState) {
  * Unreconciled manual Amount-cell entry for FIFO preview.
  * Avoids counting committed + draft twice for the same payment while typing.
  */
-export function computeUnreconciledManualAmount(customerId, installmentNumber, customerEntries, paidState) {
-  const { committed, draft } = getInstallmentManualAmounts(customerId, installmentNumber, paidState);
+export function computeUnreconciledManualAmount(
+  customerId,
+  installmentNumber,
+  customerEntries,
+  paidState,
+  applicationId = ""
+) {
+  const { committed, draft } = getInstallmentManualAmounts(customerId, installmentNumber, paidState, applicationId);
   const approvedTotal = collectSchedulePayments(customerEntries).reduce(
     (sum, entry) => sum + Number(entry.amount || 0),
     0
@@ -75,11 +81,17 @@ export function computeUnreconciledManualAmount(customerId, installmentNumber, c
   return unreconciledCommitted;
 }
 
-function buildManualExtraPayments(customerId, installmentNumber, customerEntries, paidState) {
-  const amount = computeUnreconciledManualAmount(customerId, installmentNumber, customerEntries, paidState);
+function buildManualExtraPayments(customerId, installmentNumber, customerEntries, paidState, applicationId = "") {
+  const amount = computeUnreconciledManualAmount(
+    customerId,
+    installmentNumber,
+    customerEntries,
+    paidState,
+    applicationId
+  );
   if (amount <= 0) return [];
 
-  const { entryKey } = getInstallmentManualAmounts(customerId, installmentNumber, paidState);
+  const { entryKey } = getInstallmentManualAmounts(customerId, installmentNumber, paidState, applicationId);
   const committedRecord = paidState?.committed?.[entryKey];
   const paidAt = String(committedRecord?.paidAt || new Date().toISOString());
 
@@ -105,7 +117,8 @@ export function buildScheduleWithManualPayments(customer, customerEntries, paidS
     customer.customerId,
     activeInstallmentNumber,
     customerEntries,
-    paidState
+    paidState,
+    customer.applicationId || customer.loanId || ""
   );
 
   const schedule = applyFifoPaymentsToSpecs(
@@ -114,7 +127,11 @@ export function buildScheduleWithManualPayments(customer, customerEntries, paidS
     totalPayable
   );
 
-  const manualByInstallment = getCommittedPaymentsForCustomer(customer.customerId, paidState);
+  const manualByInstallment = getCommittedPaymentsForCustomer(
+    customer.customerId,
+    paidState,
+    customer.applicationId || customer.loanId || ""
+  );
   return schedule.map((item) => {
     const baseItem = baseSchedule.find((row) => row.installmentNumber === item.installmentNumber) || item;
     const manual = manualByInstallment.get(item.installmentNumber);
@@ -253,7 +270,8 @@ export function resolveReportPaidDisplayAmount(
     customer.customerId,
     currentInstallmentNumber,
     customerEntries,
-    paidState
+    paidState,
+    customer.applicationId || customer.loanId || ""
   );
   if (manualEntryAmount > 0) {
     return manualEntryAmount;
@@ -262,7 +280,8 @@ export function resolveReportPaidDisplayAmount(
   const { committed, draft } = getInstallmentManualAmounts(
     customer.customerId,
     currentInstallmentNumber,
-    paidState
+    paidState,
+    customer.applicationId || customer.loanId || ""
   );
   const storedManualAmount = committed + draft;
   if (storedManualAmount > 0) {
@@ -349,6 +368,7 @@ export function buildCollectionReportRowsForCustomer(
     ...detail,
     ...tenure,
     ...baseMeta,
+    applicationId: String(customer.applicationId || customer.loanId || ""),
     currentDueAmount: formatCurrentDueAmount(calendarCurrent, { isPaid: isCurrentTenurePaid }),
     paid: "",
     entry: "",

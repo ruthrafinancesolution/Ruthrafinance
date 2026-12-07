@@ -111,6 +111,14 @@ export default function LoanCompletedPanel() {
     );
   }
 
+  function applyForCustomer(row) {
+    const customerId = row.customer.customerId || row.loan.customerId;
+    if (!customerId) return;
+    navigate(`/dashboard/loan-apply/${encodeURIComponent(customerId)}?applyLoan=1`, {
+      state: { applyLoan: true, customer: row.customer },
+    });
+  }
+
   return (
     <section className="min-w-0 rounded-[24px] border border-slate-200/90 bg-white p-3 shadow-sm sm:p-4">
       <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -190,6 +198,7 @@ export default function LoanCompletedPanel() {
                     <td className="px-3 py-2">{formatDate(row.completionDate)}</td>
                     <td className="px-3 py-2">Completed</td>
                     <td className="px-3 py-2">
+                      <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => openLoan(row)}
@@ -197,6 +206,14 @@ export default function LoanCompletedPanel() {
                       >
                         View
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => applyForCustomer(row)}
+                        className="app-button-primary whitespace-nowrap rounded-lg px-2.5 py-1 text-xs font-semibold"
+                      >
+                        Apply Loan
+                      </button>
+                      </div>
                     </td>
                   </tr>
                 );
