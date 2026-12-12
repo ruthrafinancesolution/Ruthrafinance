@@ -1,21 +1,191 @@
-rules_version='2'
+rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // OTP codes — Cloud Functions Admin SDK only.
-    match /phoneOtpSessions/{phone} {
-      allow read, write: if false;
+    function signedIn() { return request.auth != null; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function isAdmin() { return signedIn() && profile().data.role == 'admin'; }
+    function isEmployee() { return signedIn() && profile().data.role == 'employee'; }
+    function isStaff() { return isAdmin() || isEmployee(); }
+    function employeeHasCenter(data) {
+      return isAdmin()
+        || (isEmployee()
+          && data.keys().hasAny(['centerId'])
+          && data.centerId is string
+          && profile().data.assignedCenterIds is list
+          && data.centerId in profile().data.assignedCenterIds
+          && (!data.keys().hasAny(['subCenterId'])
+            || data.subCenterId == ''
+            || (profile().data.assignedSubCenterIds is list
+              && data.subCenterId in profile().data.assignedSubCenterIds)));
     }
 
-    // Username → login email lookup before sign-in (employee login).
+    match /phoneOtpSessions/{phone} { allow read, write: if false; }
+
+    // Required before employee sign-in; only administrators maintain mappings.
     match /employee_logins/{username} {
       allow read: if true;
-      allow write: if request.auth != null;
+      allow create, update, delete: if isAdmin();
     }
 
-    // Signed-in users (admin + employee) — required after Firebase Auth login.
-    match /{document=**} {
-      allow read, write: if request.auth != null;
+    // Financial authority is the Admin SDK Callable Function only. No client
+    // write allow overlaps these collection matches.
+    match /walletState/{stateId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /walletTransactions/{transactionId} {
+      allow read: if employeeHasCenter(resource.data);
+      allow create, update, delete: if false;
+    }
+    match /accounts_transactions/{transactionId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /accounts_salary/{salaryId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // All collection entries, including pending submissions, are validated and
+    // stamped by the trusted Callable Function.
+    match /customerAmounts/{entryId} {
+      allow read: if employeeHasCenter(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    match /customers/{customerId} {
+      allow read: if employeeHasCenter(resource.data);
+      allow create: if false;
+      // Pending application/profile edits are allowed only while the record is
+      // pending. Once approved, direct clients may change profile/KYC fields
+      // only; loan amounts, status, disbursement and repayment fields are
+      // callable-only and therefore cannot be edited through the SDK.
+      allow update: if isAdmin()
+        && (
+          (resource.data.approvalStatus == 'pending'
+            && request.resource.data.approvalStatus == 'pending')
+          || (resource.data.approvalStatus == 'pending'
+            && request.resource.data.approvalStatus == 'approved'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approvalStatus', 'customerApprovedAt']))
+          || (resource.data.approvalStatus == 'pending'
+            && request.resource.data.approvalStatus == 'rejected'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approvalStatus', 'customerRejectedAt', 'customerRejectionNote', 'isArchived', 'archivedAt']))
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'customerName', 'mobileNumber', 'alternateNumber', 'identityType',
+            'identityNumber', 'address', 'country', 'griefId',
+            'idDocumentName', 'idDocumentDataUrl', 'addressProofName',
+            'addressProofDataUrl', 'loanAgreementName', 'loanAgreementDataUrl',
+            'selectedDay', 'parentCenterLabel', 'subCenterLabel',
+            'nomineeName', 'nomineeContact', 'additionalContact',
+            'supportingDocumentNames', 'coApplicantName', 'coApplicantContact',
+            'coApplicantRelation', 'coApplicantAddress', 'coApplicantIdentityType',
+            'coApplicantIdentityNumber', 'coApplicantIdProofName',
+            'coApplicantIdProofDataUrl', 'coApplicantPhotoName', 'customerPhotoName',
+            'customerPhotoDataUrl', 'coApplicantPhotoDataUrl', 'crifDemoEligibility',
+            'lastEligibilityCheckedAt', 'testScenario', 'isTestCustomer', 'testDistrict', 'updatedAt'
+          ])
+        )
+        || (isEmployee()
+          && employeeHasCenter(resource.data)
+          && employeeHasCenter(request.resource.data)
+          && resource.data.createdByUid == request.auth.uid
+          && request.resource.data.createdByUid == resource.data.createdByUid
+          && request.resource.data.approvalStatus == resource.data.approvalStatus
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'customerName', 'mobileNumber', 'alternateNumber', 'identityType',
+            'identityNumber', 'address', 'country', 'griefId',
+            'idDocumentName', 'idDocumentDataUrl', 'addressProofName',
+            'addressProofDataUrl', 'loanAgreementName', 'loanAgreementDataUrl',
+            'selectedDay', 'parentCenterLabel', 'subCenterLabel',
+            'nomineeName', 'nomineeContact', 'additionalContact',
+            'supportingDocumentNames', 'coApplicantName', 'coApplicantContact',
+            'coApplicantRelation', 'coApplicantAddress', 'coApplicantIdentityType',
+            'coApplicantIdentityNumber', 'coApplicantIdProofName',
+            'coApplicantIdProofDataUrl', 'coApplicantPhotoName', 'customerPhotoName',
+            'customerPhotoDataUrl', 'coApplicantPhotoDataUrl', 'crifDemoEligibility',
+            'lastEligibilityCheckedAt', 'testScenario', 'isTestCustomer', 'testDistrict', 'updatedAt'
+          ]));
+      // Deletion/restore/rename is a multi-collection operation and is
+      // callable-only so linked financial history cannot be partially changed.
+      allow delete: if false;
+    }
+
+    // Loan approval is callable-only. The client can work with applications
+    // only while they are pending; an Admin SDK transaction performs the
+    // pending-to-approved transition together with the disbursement.
+    match /loanApplications/{applicationId} {
+      allow read: if employeeHasCenter(resource.data);
+      allow create, update, delete: if false;
+    }
+    match /loanRequests/{requestId} {
+      allow read: if isAdmin() || (isEmployee() && resource.data.requestedByUid == request.auth.uid && employeeHasCenter(resource.data));
+      allow create: if false;
+      allow update, delete: if false;
+    }
+
+    // Loan IDs are reserved only by the trusted Callable transaction.
+    match /loanIdSequence/{sequenceId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    // Emulator-only reservation counters are also Admin SDK/Callable-only.
+    match /loanIdSequenceTests/{namespace} {
+      allow read, create, update, delete: if false;
+    }
+
+    // Profiles must already exist before deployment; role/identity cannot be
+    // self-escalated by clients.
+    match /users/{userId} {
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow create: if isAdmin();
+      // Administrators retain legacy profile-repair access for Auth UID
+      // migrations; employee self-edits go through profileMutation Callable
+      // so the audit record is transactionally coupled.
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /employee_centers/{employeeId} {
+      allow read: if isAdmin() || (isEmployee() && employeeId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+    match /centers/{centerId} {
+      allow read: if isAdmin()
+        || (isEmployee()
+          && profile().data.assignedCenterIds is list
+          && centerId in profile().data.assignedCenterIds);
+      allow create, update, delete: if isAdmin();
+    }
+    match /subCenters/{subCenterId} {
+      allow read: if isAdmin()
+        || (isEmployee()
+          && resource.data.centerId is string
+          && profile().data.assignedCenterIds is list
+          && resource.data.centerId in profile().data.assignedCenterIds
+          && profile().data.assignedSubCenterIds is list
+          && subCenterId in profile().data.assignedSubCenterIds);
+      allow create, update, delete: if isAdmin();
+    }
+    match /accounts_categories/{categoryId} {
+      allow read, create, update, delete: if isAdmin();
+    }
+    match /accounts_reports/{reportId} {
+      allow read, create, update, delete: if isAdmin();
+    }
+    match /notifications/{notificationId} {
+      allow read: if isAdmin()
+        || (isEmployee()
+          && resource.data.audienceUid == request.auth.uid
+          && employeeHasCenter(resource.data));
+      allow create, update, delete: if false;
+    }
+    match /auditLogs/{auditId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+    match /deletedCustomers/{customerId} {
+      allow read, create, update, delete: if isAdmin();
     }
   }
 }

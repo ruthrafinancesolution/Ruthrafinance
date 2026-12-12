@@ -1,0 +1,25 @@
+{
+  "firestore": {
+    "database": "(default)",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "ignore": ["node_modules", ".git", "firebase-debug.log", "firebase-debug.*.log", "*.local"]
+    }
+  ],
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "emulators": {
+    "auth": { "host": "127.0.0.1", "port": 19102 },
+    "firestore": { "host": "127.0.0.1", "port": 18083 },
+    "storage": { "host": "127.0.0.1", "port": 19202 },
+    "functions": { "host": "127.0.0.1", "port": 15004 },
+    "ui": { "enabled": true, "host": "127.0.0.1", "port": 14003 },
+    "singleProjectMode": true
+  }
+}
