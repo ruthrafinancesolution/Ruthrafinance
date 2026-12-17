@@ -3,6 +3,7 @@ import { collection, getDocsFromServer, onSnapshot, query, where } from "firebas
 import { db } from "../firebase/config";
 import useAuth from "../hooks/useAuth";
 import { isRecordDeleted, isVisibleCustomerRecord } from "../utils/recordFlags";
+import { assignedCanonicalCenterIds } from "../utils/centerOwnership";
 
 const LoanDataSyncContext = createContext(null);
 
@@ -98,6 +99,26 @@ export function LoanDataSyncProvider({ children }) {
     setLoading(true);
     setError(null);
     const isAdmin = profile?.role === "admin";
+    const assignedCenterIds = assignedCanonicalCenterIds(profile);
+    const isScopedEmployee = !isAdmin;
+    if (isScopedEmployee && assignedCenterIds.length === 0) {
+      setCustomers([]);
+      setEntries([]);
+      setLoanRequests([]);
+      setLoanApplications([]);
+      setLoading(false);
+      setError(new Error("Your employee profile has no canonical center assignment."));
+      return undefined;
+    }
+    const customerSource = isAdmin
+      ? collection(db, "customers")
+      : query(collection(db, "customers"), where("centerId", "in", assignedCenterIds));
+    const entrySource = isAdmin
+      ? collection(db, "customerAmounts")
+      : query(collection(db, "customerAmounts"), where("centerId", "in", assignedCenterIds));
+    const applicationSource = isAdmin
+      ? collection(db, "loanApplications")
+      : query(collection(db, "loanApplications"), where("centerId", "in", assignedCenterIds));
     // Core lists (customers + collections) must not wait on loan requests/applications —
     // otherwise the Customer page can stay on "Loading…" forever while Firestore data exists.
     const gates = { customers: false, entries: false };
@@ -124,8 +145,8 @@ export function LoanDataSyncProvider({ children }) {
     const startListeners = async () => {
       try {
         const [serverCustomers, serverEntries] = await Promise.all([
-          getDocsFromServer(query(collection(db, "customers"))),
-          getDocsFromServer(collection(db, "customerAmounts")),
+          getDocsFromServer(customerSource),
+          getDocsFromServer(entrySource),
         ]);
         if (!cancelled) {
           setCustomers(mapCustomerDocs(serverCustomers.docs));
@@ -143,7 +164,7 @@ export function LoanDataSyncProvider({ children }) {
         console.warn("[sync] server fetch:", serverError?.message || serverError);
       }
 
-      unsubCustomers = onSnapshot(query(collection(db, "customers")), (snap) => {
+      unsubCustomers = onSnapshot(customerSource, (snap) => {
         if (cancelled) return;
         setCustomers(mapCustomerDocs(snap.docs));
         if (!gates.customers) {
@@ -152,7 +173,7 @@ export function LoanDataSyncProvider({ children }) {
         }
       }, onCoreErr);
 
-      unsubEntries = onSnapshot(collection(db, "customerAmounts"), (snap) => {
+      unsubEntries = onSnapshot(entrySource, (snap) => {
         if (cancelled) return;
         setEntries(mapEntryDocs(snap.docs));
         if (!gates.entries) {
@@ -177,7 +198,11 @@ export function LoanDataSyncProvider({ children }) {
         );
       } else if (user?.uid) {
         unsubLoanRequests = onSnapshot(
-          query(collection(db, "loanRequests"), where("requestedByUid", "==", user.uid)),
+          query(
+            collection(db, "loanRequests"),
+            where("requestedByUid", "==", user.uid),
+            where("centerId", "in", assignedCenterIds)
+          ),
           (snap) => {
             if (cancelled) return;
             setLoanRequests(mapLoanRequestDocs(snap.docs));
@@ -202,7 +227,7 @@ export function LoanDataSyncProvider({ children }) {
       };
 
       unsubLoanApplications = onSnapshot(
-        query(collection(db, "loanApplications")),
+        applicationSource,
         (snap) => {
           if (cancelled) return;
           setLoanApplications(mapLoanApplicationDocs(snap.docs));
@@ -221,7 +246,7 @@ export function LoanDataSyncProvider({ children }) {
         await user.getIdToken(true);
         if (cancelled) return;
         startListeners();
-      } catch (tokenError) {
+      } catch {
         try {
           await user.getIdToken();
           if (cancelled) return;
@@ -239,7 +264,7 @@ export function LoanDataSyncProvider({ children }) {
       unsubLoanRequests();
       unsubLoanApplications();
     };
-  }, [user, profile?.role]);
+  }, [user, profile?.role, profile?.assignedCenterIds?.join("|")]);
 
   const value = useMemo(
     () => ({

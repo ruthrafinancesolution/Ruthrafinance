@@ -28,6 +28,11 @@ import { getNextCustomerId } from "../services/userAuth";
 import { getDocumentDataUrlField } from "../utils/customerDocumentAttachments";
 import { fileToStorableDataUrl } from "../utils/fileToStorableDataUrl";
 import { persistableCenterFieldsFromSelectedDay } from "../utils/centerDisplay";
+import { isUsingFirebaseEmulators } from "../firebase/environment";
+
+const loadDemoCrifEligibility = import.meta.env.DEV
+  ? () => import("../services/crifEligibilityDemo")
+  : null;
 import { DAY_CENTER_LABELS, loadLoanCenters } from "../constants/dayCenters";
 
 const INVALID_FIELD =
@@ -182,6 +187,7 @@ export default function CustomerCreateStreamlinedForm({
   const [verifiedAtPhone, setVerifiedAtPhone] = useState("");
   const [otpModalOpen, setOtpModalOpen] = useState(false);
   const strictOnboarding = !isEdit;
+  const phoneOtpAvailable = isUsingFirebaseEmulators();
 
   const allCenters = useMemo(() => loadLoanCenters(), []);
   const isHighlighted = useCallback((key) => highlightedFields.has(key), [highlightedFields]);
@@ -194,7 +200,7 @@ export default function CustomerCreateStreamlinedForm({
     });
   }, []);
   const phoneDigitsOk = form.mobileNumber.length === 10 && !phoneError;
-  const canOpenOtp = !primaryPhoneVerified && phoneDigitsOk;
+  const canOpenOtp = phoneOtpAvailable && !primaryPhoneVerified && phoneDigitsOk;
   const dayOptions = DAY_CENTER_LABELS;
   const daySelectOptions = useMemo(
     () => (form.selectedDay && !DAY_CENTER_LABELS.includes(form.selectedDay) ? [form.selectedDay, ...DAY_CENTER_LABELS] : DAY_CENTER_LABELS),
@@ -400,7 +406,7 @@ export default function CustomerCreateStreamlinedForm({
     setAlternatePhoneError("");
     setCrifCheckLoading(true);
     try {
-      const { fetchDemoCrifEligibility } = await import("../services/crifEligibilityDemo");
+      const { fetchDemoCrifEligibility } = await loadDemoCrifEligibility();
       const result = await fetchDemoCrifEligibility(
         { identityNumber: form.identityNumber, customerName: form.customerName },
         { minDelayMs: 700 }
@@ -632,6 +638,11 @@ export default function CustomerCreateStreamlinedForm({
                       Mobile verified
                     </span>
                   ) : null}
+                  {!phoneOtpAvailable && strictOnboarding ? (
+                    <p className="basis-full text-xs font-medium text-amber-800">
+                      Phone verification and customer creation are unavailable on the Firebase Spark plan because the trusted backend is not deployed.
+                    </p>
+                  ) : null}
                 </div>
                 <FieldError message={phoneError || (isHighlighted("mobileNumber") ? "Mobile number is required." : "")} />
               </div>
@@ -709,18 +720,22 @@ export default function CustomerCreateStreamlinedForm({
                   message={alternatePhoneError || (isHighlighted("alternateNumber") ? "Alternate number is required." : "")}
                 />
               </div>
-              <button
-                type="button"
-                onClick={runDemoCrifCheck}
-                disabled={crifCheckLoading}
-                className="app-button-primary inline-flex h-11 min-w-[180px] items-center justify-center whitespace-nowrap rounded-2xl px-5 text-sm font-semibold shadow-sm transition hover:brightness-105 disabled:opacity-60"
-              >
-                {crifCheckLoading ? <Loader2 className="mx-auto h-4 w-4 animate-spin" /> : "Check Eligibility"}
-              </button>
+              {import.meta.env.DEV ? (
+                <button
+                  type="button"
+                  onClick={runDemoCrifCheck}
+                  disabled={crifCheckLoading}
+                  className="app-button-primary inline-flex h-11 min-w-[180px] items-center justify-center whitespace-nowrap rounded-2xl px-5 text-sm font-semibold shadow-sm transition hover:brightness-105 disabled:opacity-60"
+                >
+                  {crifCheckLoading ? <Loader2 className="mx-auto h-4 w-4 animate-spin" /> : "Check Eligibility"}
+                </button>
+              ) : (
+                <span className="text-xs font-medium text-slate-500">Eligibility unavailable</span>
+              )}
             </div>
             <FieldError message={crifPrecheckError} />
 
-            <div className="mt-3 flex flex-wrap items-center gap-2">
+            {import.meta.env.DEV ? <div className="mt-3 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={runDemoCrifCheck}
@@ -738,7 +753,7 @@ export default function CustomerCreateStreamlinedForm({
                   Checked {new Date(lastEligibilityCheckedAt).toLocaleString("en-IN")}
                 </span>
               ) : null}
-            </div>
+            </div> : null}
 
             {crifDemoResult ? (
               <div

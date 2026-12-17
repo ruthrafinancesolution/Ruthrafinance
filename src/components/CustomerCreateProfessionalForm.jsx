@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Loader2, Phone, ShieldAlert } from "lucide-react";
+import { CheckCircle2, Loader2, Phone, ShieldAlert, X } from "lucide-react";
 import { createCustomer } from "../services/userAuth";
-import { fetchDemoCrifEligibility } from "../services/crifEligibilityDemo";
 import { DocumentCompactAttach, DocumentPhotoTile } from "./DocumentUploadControls";
 import { getDocumentDataUrlField } from "../utils/customerDocumentAttachments";
 import { fileToStorableDataUrl } from "../utils/fileToStorableDataUrl";
@@ -13,6 +12,11 @@ import {
   validatePhoneNumber,
 } from "../utils/customerValidation";
 import { DAY_CENTER_LABELS, loadLoanCenters } from "../constants/dayCenters";
+import { isUsingFirebaseEmulators } from "../firebase/environment";
+
+const loadDemoCrifEligibility = import.meta.env.DEV
+  ? () => import("../services/crifEligibilityDemo")
+  : null;
 
 function loadCenters() {
   return loadLoanCenters();
@@ -127,7 +131,8 @@ export default function CustomerCreateProfessionalForm({
   const requirePhoneOtp = !initialData;
   const submitBlockedByOtp = requirePhoneOtp && !primaryPhoneVerified;
   const phoneDigitsOk = form.mobileNumber.length === 10 && !phoneError;
-  const canOpenOtp = requirePhoneOtp && !primaryPhoneVerified && phoneDigitsOk;
+  const phoneOtpAvailable = isUsingFirebaseEmulators();
+  const canOpenOtp = phoneOtpAvailable && requirePhoneOtp && !primaryPhoneVerified && phoneDigitsOk;
   const dayOptions = DAY_CENTER_LABELS;
   const subOptions = form.selectedDay
     ? allCenters.filter((c) => c.parent === form.selectedDay).map((c) => c.label)
@@ -159,6 +164,10 @@ export default function CustomerCreateProfessionalForm({
   };
 
   const runDemoCrifCheck = useCallback(async () => {
+    if (!import.meta.env.DEV) {
+      setCrifPrecheckError("Eligibility checks are unavailable until a production CRIF provider is configured.");
+      return;
+    }
     const idErr = safeValidateIdentityNumber(form.identityType, form.identityNumber);
     const altErr = validatePhoneNumber(form.alternateNumber, "Alternate number");
     if (idErr || altErr) {
@@ -172,6 +181,7 @@ export default function CustomerCreateProfessionalForm({
     setAlternatePhoneError("");
     setCrifCheckLoading(true);
     try {
+      const { fetchDemoCrifEligibility } = await loadDemoCrifEligibility();
       const result = await fetchDemoCrifEligibility(
         { identityNumber: form.identityNumber, customerName: form.customerName },
         { minDelayMs: 700 }
@@ -387,6 +397,11 @@ export default function CustomerCreateProfessionalForm({
                         Verified
                       </span>
                     ) : null}
+                    {!phoneOtpAvailable ? (
+                      <span className="text-[10px] font-medium text-amber-800">
+                        Phone verification is unavailable on the Firebase Spark plan; customer creation is disabled.
+                      </span>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
@@ -515,27 +530,31 @@ export default function CustomerCreateProfessionalForm({
               </label>
               <div className="flex flex-col gap-1 sm:items-end">
                 <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500 sm:text-right">Eligibility</span>
-                <button
-                  type="button"
-                  onClick={runDemoCrifCheck}
-                  disabled={crifCheckLoading}
-                  className="app-button-primary w-full px-4 py-2.5 text-xs font-semibold shadow-sm transition hover:shadow-md disabled:opacity-60 sm:w-auto sm:min-w-[168px]"
-                >
-                  {crifCheckLoading ? (
-                    <span className="inline-flex items-center justify-center gap-2">
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                      Checking…
-                    </span>
-                  ) : (
-                    "Check Eligibility"
-                  )}
-                </button>
+                {import.meta.env.DEV ? (
+                  <button
+                    type="button"
+                    onClick={runDemoCrifCheck}
+                    disabled={crifCheckLoading}
+                    className="app-button-primary w-full px-4 py-2.5 text-xs font-semibold shadow-sm transition hover:shadow-md disabled:opacity-60 sm:w-auto sm:min-w-[168px]"
+                  >
+                    {crifCheckLoading ? (
+                      <span className="inline-flex items-center justify-center gap-2">
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                        Checking…
+                      </span>
+                    ) : (
+                      "Check Eligibility"
+                    )}
+                  </button>
+                ) : (
+                  <span className="text-xs font-medium text-slate-500">Eligibility unavailable</span>
+                )}
               </div>
             </div>
 
             {crifPrecheckError ? <p className="text-center text-[11px] font-medium text-rose-600 sm:text-left">{crifPrecheckError}</p> : null}
 
-            <div className="space-y-4 border-t border-slate-200 pt-6">
+            {import.meta.env.DEV ? <div className="space-y-4 border-t border-slate-200 pt-6">
               <div className="flex w-full max-w-3xl flex-col items-center gap-3 sm:mx-auto sm:flex-row sm:flex-wrap sm:justify-center">
                 <button
                   type="button"
@@ -584,7 +603,7 @@ export default function CustomerCreateProfessionalForm({
                   <p className="mt-2 text-[11px] text-slate-500 transition group-hover:text-slate-700">Tap for full report</p>
                 </button>
               ) : null}
-            </div>
+            </div> : null}
 
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="space-y-1">
@@ -675,7 +694,9 @@ export default function CustomerCreateProfessionalForm({
             ) : null}
             {submitBlockedByOtp ? (
               <p className="w-full max-w-[430px] text-center text-xs font-medium text-amber-900">
-                Please verify mobile number before submitting.
+                {phoneOtpAvailable
+                  ? "Please verify mobile number before submitting."
+                  : "Phone verification requires the trusted backend and is unavailable on the Firebase Spark plan."}
               </p>
             ) : null}
             <button type="submit" disabled={loading || submitBlockedByOtp} className="inline-flex w-[430px] items-center justify-center gap-2 rounded-xl bg-slate-900 px-8 py-5 text-[1.45rem] font-semibold text-white disabled:opacity-70">

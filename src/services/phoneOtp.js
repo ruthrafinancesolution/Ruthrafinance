@@ -3,6 +3,9 @@ import app from "../firebase/config";
 import { assertLocalEmulatorsReady } from "../firebase/emulatorHealth";
 import { getEmulatorEndpoints, isUsingFirebaseEmulators } from "../firebase/environment";
 
+export const SPARK_PHONE_OTP_MESSAGE =
+  "Phone verification is unavailable on the Firebase Spark plan because it requires a trusted backend. No data was changed.";
+
 export {
   OTP_EXPIRY_SEC,
   OTP_MAX_ATTEMPTS,
@@ -43,24 +46,30 @@ function mapCallableError(error) {
 
 /** Sends a 6-digit OTP SMS to the customer mobile (admin must be signed in). */
 export async function sendPhoneOtp(phone) {
+  if (!isUsingFirebaseEmulators()) {
+    throw new Error(SPARK_PHONE_OTP_MESSAGE);
+  }
   connectFunctionsEmulatorIfNeeded();
   try {
     const callable = httpsCallable(functions, "sendPhoneOtp");
     const result = await callable({ phone });
     return result.data || { ok: true };
   } catch (error) {
-    throw new Error(mapCallableError(error));
+    throw new Error(mapCallableError(error), { cause: error });
   }
 }
 
 /** Verifies the OTP entered by admin against the server session. */
 export async function verifyPhoneOtp(phone, otp) {
+  if (!isUsingFirebaseEmulators()) {
+    throw new Error(SPARK_PHONE_OTP_MESSAGE);
+  }
   connectFunctionsEmulatorIfNeeded();
   try {
     const callable = httpsCallable(functions, "verifyPhoneOtp");
     const result = await callable({ phone, otp });
     return result.data || { ok: true, verified: true };
   } catch (error) {
-    throw new Error(mapCallableError(error));
+    throw new Error(mapCallableError(error), { cause: error });
   }
 }

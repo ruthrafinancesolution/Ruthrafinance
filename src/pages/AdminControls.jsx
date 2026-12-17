@@ -1,39 +1,23 @@
-import { useEffect, useState } from "react";
-import { Database, RefreshCw, ShieldCheck, Trash2, UsersRound } from "lucide-react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { RefreshCw, ShieldCheck, UsersRound } from "lucide-react";
 import AdminLayout from "../components/dashboard/AdminLayout";
-import { notifyLoanCentersChanged } from "../constants/loanCenterStorage";
-import useAuth from "../hooks/useAuth";
-import { ensureDefaultAccountsCategories } from "../services/accounts";
 import {
   listAuditLogs,
   listUsers,
-  resetDemoData,
-  seedAllTestData,
-  seedDemoLoanFlowData,
-  seedDummySubcenterCustomers,
   updateUserRole,
 } from "../services/userAuth";
-import { isUsingFirebaseEmulators } from "../firebase/environment";
-import { isDevTestingMode } from "../utils/devTesting";
+
+const LocalDemoTools = import.meta.env.DEV
+  ? lazy(() => import("../testing/LocalDemoTools.jsx"))
+  : null;
 
 export default function AdminControls() {
-  const { user, profile, refreshProfile } = useAuth();
-  const showDevReset = isDevTestingMode();
   const [users, setUsers] = useState([]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [savingId, setSavingId] = useState("");
-  const [seeding, setSeeding] = useState(false);
-  const [seedingBundle, setSeedingBundle] = useState(false);
-  const [seedingSub, setSeedingSub] = useState(false);
-  const [seedSummary, setSeedSummary] = useState(null);
-  const [bundleSummary, setBundleSummary] = useState(null);
-  const [subcenterSummary, setSubcenterSummary] = useState(null);
-  const [resettingFinance, setResettingFinance] = useState(false);
-  const [resetSummary, setResetSummary] = useState(null);
-
   const loadData = async () => {
     setLoading(true);
     setError("");
@@ -52,6 +36,9 @@ export default function AdminControls() {
     loadData();
   }, []);
 
+  /* Local demo handlers live in src/testing/LocalDemoTools.jsx and are
+     dynamically imported only in development builds. */
+  /*
   const handleSeedDemo = async () => {
     if (
       !window.confirm(
@@ -65,7 +52,7 @@ export default function AdminControls() {
     setError("");
     setStatus("");
     try {
-      const result = await seedDemoLoanFlowData();
+      const result = await runLocalDemoOperation("seedDemoLoanFlowData");
       setSeedSummary(result);
       setStatus("Demo loan flow data created. Check Customers, Monday day list, and Collection approvals.");
       await loadData();
@@ -75,7 +62,9 @@ export default function AdminControls() {
       setSeeding(false);
     }
   };
+  */
 
+  /*
   const handleSeedBundle = async () => {
     if (
       !window.confirm(
@@ -89,7 +78,7 @@ export default function AdminControls() {
     setError("");
     setStatus("");
     try {
-      const result = await seedAllTestData();
+      const result = await runLocalDemoOperation("seedAllTestData");
       setBundleSummary(result);
       setStatus("Test dataset created. Use Customer day filters, Archived tab, and employee Monday/Tue… views.");
       await loadData();
@@ -113,7 +102,7 @@ export default function AdminControls() {
     setError("");
     setStatus("");
     try {
-      const result = await seedDummySubcenterCustomers();
+      const result = await runLocalDemoOperation("seedDummySubcenterCustomers");
       setSubcenterSummary(result);
       setStatus(
         `Dummy sub-centres: created ${result.createdCount} customer(s); ${result.skippedSlotCount} slot(s) already had a customer. Reports and Center views update automatically.`
@@ -142,7 +131,7 @@ export default function AdminControls() {
     setError("");
     setStatus("");
     try {
-      const result = await resetDemoData();
+      const result = await runLocalDemoOperation("resetDemoData");
       if (typeof window !== "undefined") {
         window.localStorage.removeItem("loanCenters");
         notifyLoanCentersChanged();
@@ -165,6 +154,8 @@ export default function AdminControls() {
     }
   };
 
+  */
+
   const handleRoleChange = async (userId, role) => {
     setSavingId(userId);
     setStatus("");
@@ -186,6 +177,12 @@ export default function AdminControls() {
       description="User management, permission roles, audit logs, and activity tracking."
     >
       <div className="app-grid-page grid gap-4 lg:grid-cols-[1fr_1fr]">
+        {LocalDemoTools ? (
+          <Suspense fallback={null}>
+            <LocalDemoTools onRefresh={loadData} />
+          </Suspense>
+        ) : null}
+        {/*
         <section className="app-panel rounded-[30px] p-6 lg:col-span-2">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -318,6 +315,7 @@ export default function AdminControls() {
             </div>
           ) : null}
         </section>
+        */}
 
         <section className="app-panel rounded-[30px] p-6">
           <div className="flex items-center justify-between gap-3">

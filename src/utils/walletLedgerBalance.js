@@ -72,14 +72,14 @@ export function sumUnsyncedOfficeWalletDelta(walletRows, officeTransactions = []
   return delta;
 }
 
-/** Sum disbursement debits already recorded for a customer. */
-export function sumLoanDisbursementsForCustomer(walletRows, customerId) {
-  const cid = String(customerId || "");
-  if (!cid) return 0;
+/** Sum disbursement debits already recorded for one Loan ID. */
+export function sumLoanDisbursementsForLoan(walletRows, applicationId) {
+  const loanId = String(applicationId || "");
+  if (!loanId) return 0;
   return filterLoanWalletLedgerRows(walletRows).reduce((sum, r) => {
     const lt = r.ledgerType || r.type || "";
     if (lt !== WALLET_LEDGER_TYPES.LOAN_DISBURSEMENT) return sum;
-    if (String(r.referenceId || r.customerId || "") !== cid) return sum;
+    if (String(r.applicationId || r.loanId || r.referenceId || "") !== loanId) return sum;
     return sum + Number(r.debit ?? r.amount ?? 0);
   }, 0);
 }
@@ -99,14 +99,14 @@ export function isBookedLoanCustomer(c) {
   return true;
 }
 
-/** True if an explicit loan_disbursement ledger row exists for this customer. */
-export function ledgerHasLoanDisbursementForCustomer(walletRows, customerId) {
-  const cid = String(customerId || "");
-  if (!cid) return false;
+/** True if an explicit loan_disbursement ledger row exists for this Loan ID. */
+export function ledgerHasLoanDisbursementForLoan(walletRows, applicationId) {
+  const loanId = String(applicationId || "");
+  if (!loanId) return false;
   return filterLoanWalletLedgerRows(walletRows).some((r) => {
     const lt = r.ledgerType || r.type || "";
     if (lt !== WALLET_LEDGER_TYPES.LOAN_DISBURSEMENT) return false;
-    return String(r.referenceId || r.customerId || "") === cid;
+    return String(r.applicationId || r.loanId || r.referenceId || "") === loanId;
   });
 }
 
@@ -140,14 +140,22 @@ export function buildWalletTransactionTimelineDescending(
   const opening = Number(cashOpening) || 0;
   const allLedgerRows = (walletRows || []).filter((r) => !r.isDeleted);
   const ledgerEmiEntryIds = new Set();
-  const ledgerLoanCustomerIds = new Set();
+  const ledgerLoanApplicationIds = new Set();
+  const legacyLedgerLoanCustomerIds = new Set();
   allLedgerRows.forEach((r) => {
     const lt = r.ledgerType || r.type || "";
     if (lt === WALLET_LEDGER_TYPES.EMI_COLLECTION && (r.entryId || r.referenceId)) {
       ledgerEmiEntryIds.add(r.entryId || r.referenceId);
     }
-    if (lt === WALLET_LEDGER_TYPES.LOAN_DISBURSEMENT && (r.referenceId || r.customerId)) {
-      ledgerLoanCustomerIds.add(String(r.referenceId || r.customerId));
+    if (lt === WALLET_LEDGER_TYPES.LOAN_DISBURSEMENT) {
+      const loanId = r.applicationId || r.loanId;
+      if (loanId) {
+        ledgerLoanApplicationIds.add(String(loanId));
+      } else if (r.customerId || r.referenceId) {
+        // Historical ledger rows were customer-scoped. They remain a record of
+        // that customer's prior disbursement, while new rows are Loan-ID scoped.
+        legacyLedgerLoanCustomerIds.add(String(r.customerId || r.referenceId));
+      }
     }
   });
 
@@ -289,20 +297,24 @@ export function buildWalletTransactionTimelineDescending(
   });
 
   activeLoans.forEach((c) => {
-    const cid = String(c.customerId || "");
-    if (cid && ledgerLoanCustomerIds.has(cid)) return;
+    const applicationId = String(c.applicationId || c.loanId || "");
+    const customerId = String(c.customerId || "");
+    if (
+      (applicationId && ledgerLoanApplicationIds.has(applicationId)) ||
+      legacyLedgerLoanCustomerIds.has(customerId)
+    ) return;
     const principal = Number(c.loanAmount || 0);
     if (principal <= 0) return;
     const sortAt = disbursementSortTime(c);
     const raw = c.disbursementDate || c.loanApprovedAt || c.submittedAt;
     items.push({
-      id: `syn-loan-${c.customerId}`,
+      id: `syn-loan-${applicationId || c.customerId}`,
       sortAt,
       atLabel: formatDateTime(raw || new Date(sortAt).toISOString()),
       ledgerType: WALLET_LEDGER_TYPES.LOAN_DISBURSEMENT,
       label: "Loan disbursement",
       personName: c.customerName || c.customerId || "Customer",
-      referenceId: String(c.customerId || "—"),
+      referenceId: applicationId || String(c.customerId || "—"),
       credit: 0,
       debit: principal,
       remarks: `Principal out${c.selectedDay ? ` · ${c.selectedDay}` : ""}`,

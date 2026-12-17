@@ -2,8 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import { doc, onSnapshot } from "firebase/firestore";
 import { auth, db } from "../firebase/config";
-import { loadCurrentProfile, seedDefaultAccounts } from "../services/userAuth";
-import { isNativeApp } from "../utils/authSession";
+import { loadCurrentProfile } from "../services/userAuth";
 import AuthContext from "./authContext";
 
 const AUTH_INIT_TIMEOUT_MS = 25_000;
@@ -98,11 +97,9 @@ export function AuthProvider({ children }) {
         setProfile(null);
         profileUidRef.current = null;
         setLoading(false);
-        if (!isNativeApp()) {
-          void seedDefaultAccounts().catch((bootstrapError) => {
-            console.warn("[bootstrap] Default admin setup:", bootstrapError);
-          });
-        }
+        // Demo account creation is intentionally never automatic. Use the
+        // explicit emulator-only test seeder when local fixtures are needed;
+        // the live login screen must remain read-only while signed out.
         return;
       }
 

@@ -63,7 +63,7 @@ function resolvePaidForPrint(row, paidState = { drafts: {}, committed: {} }) {
 
 function resolveEntryForPrint(row, paidState = { drafts: {}, committed: {} }) {
   if (row.installmentNumber == null) return "—";
-  const entryKey = makePaidEntryKey(row.customerId, row.installmentNumber, row.applicationId);
+  const entryKey = makePaidEntryKey(row.customerId, row.installmentNumber);
   const draftAmount = sanitizePaidAmount(paidState.drafts?.[entryKey]);
   return draftAmount ? formatCurrencyForPrint(Number(draftAmount)) : "—";
 }

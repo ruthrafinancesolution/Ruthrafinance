@@ -3,7 +3,6 @@ import { getCollectionIntervalDays, normalizeCollectionFrequency } from "./loanT
 import { resolveCustomerCenterDisplay } from "./centerDisplay.js";
 import { getCenterMatchLabels } from "./employeeScope.js";
 import { isActiveCustomerRecord } from "./recordFlags.js";
-import { isLoanFullyCompleted, paidAmountForLoan } from "./loanCompletion.js";
 
 const LOAN_MERGE_FIELDS = [
   "applicationId",
@@ -158,81 +157,23 @@ export function isCollectionEligibleCustomer(customer) {
   return hasValidLoanForCollection(customer);
 }
 
-/** Resolves the customer's current loan without merging repayment fields from another loan. */
-export function currentLoanForCustomer(customer, loanApplications = []) {
-  const customerId = String(customer?.customerId || customer?.id || "");
-  const loans = (loanApplications || []).filter((loan) => String(loan?.customerId || "") === customerId);
-  const currentId = String(customer?.applicationId || customer?.loanId || "");
-  const current = loans.find((loan) => String(loan?.applicationId || loan?.id || "") === currentId);
-  if (current) return current;
-  return [...loans].sort((left, right) => String(right.submittedAt || "").localeCompare(String(left.submittedAt || "")))[0] || customer;
-}
+export function prepareCustomersForCollectionReport(customers = [], loanApplications = []) {
+  const merged = mergeCustomersWithLoanApplications(customers, loanApplications);
+  const knownIds = new Set(merged.map((customer) => customer.customerId).filter(Boolean));
 
-function loanIdForRecord(loan) {
-  return String(loan?.applicationId || loan?.loanId || loan?.id || "");
-}
-
-function loanRecordsForCustomer(customer, loanApplications = []) {
-  const customerId = String(customer?.customerId || customer?.id || "");
-  const records = (loanApplications || []).filter(
-    (loan) => String(loan?.customerId || "") === customerId
-  );
-  const customerLoanId = loanIdForRecord(customer);
-  if (customerLoanId && !records.some((loan) => loanIdForRecord(loan) === customerLoanId)) {
-    records.push(customer);
-  }
-  return records;
-}
-
-function submittedAtValue(loan) {
-  return String(loan?.submittedAt || loan?.loanAppliedAt || loan?.loanIssueDate || "");
-}
-
-/**
- * The collection report must operate on one approved, outstanding loan only.
- * It deliberately evaluates payment history by applicationId so an older loan
- * cannot make a newer loan appear paid (or vice versa).
- */
-export function eligibleCollectionLoanForCustomer(customer, loanApplications = [], entries = []) {
-  const loans = loanRecordsForCustomer(customer, loanApplications);
-  return loans
-    .map((loan) => {
-      const enriched = enrichCustomerForCollection({ ...customer, ...loan, customerId: customer?.customerId || loan.customerId });
-      const paid = paidAmountForLoan(enriched, loans, entries);
-      const outstandingBalance = Math.max(Number(enriched.totalPayable || 0) - paid, 0);
-      return { enriched, paid, outstandingBalance };
-    })
-    .filter(({ enriched, paid, outstandingBalance }) => {
-      if (String(enriched.approvalStatus || "").toLowerCase() !== "approved") return false;
-      if (!hasValidLoanForCollection(enriched)) return false;
-      if (outstandingBalance <= 0) return false;
-      return !isLoanFullyCompleted(enriched, paid);
-    })
-    .sort((left, right) => submittedAtValue(right.enriched).localeCompare(submittedAtValue(left.enriched)))[0]?.enriched || null;
-}
-
-export function prepareCustomersForCollectionReport(customers = [], loanApplications = [], entries = []) {
-  const customersById = new Map();
-  (customers || []).forEach((customer) => {
-    const customerId = String(customer?.customerId || customer?.id || "");
-    if (customerId) customersById.set(customerId, customer);
-  });
-  (loanApplications || []).forEach((application) => {
-    const customerId = String(application?.customerId || "");
-    if (!customerId || customersById.has(customerId)) return;
-    customersById.set(customerId, {
+  loanApplications.forEach((application) => {
+    const customerId = application?.customerId;
+    if (!customerId || knownIds.has(customerId)) return;
+    knownIds.add(customerId);
+    merged.push({
       customerId,
       customerName: application.customerName,
       mobileNumber: application.mobileNumber,
+      ...application,
     });
   });
 
-  return [...customersById.values()].flatMap((customer) => {
-    if (!isActiveCustomerRecord(customer)) return [];
-    const loan = eligibleCollectionLoanForCustomer(customer, loanApplications, entries);
-    if (!loan) return [];
-    return [{ ...customer, ...loan, customerId: customer.customerId || loan.customerId }];
-  });
+  return merged.map(enrichCustomerForCollection).filter(isCollectionEligibleCustomer);
 }
 
 export function customerMatchesEmployeeCenters(customer, assignedCenter, allCenters) {

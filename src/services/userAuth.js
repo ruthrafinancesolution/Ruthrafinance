@@ -1,9 +1,7 @@
 import { Capacitor } from "@capacitor/core";
 import { signInWithEmailAndPassword, signOut } from "firebase/auth";
 import {
-  arrayUnion,
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -20,15 +18,10 @@ import {
   ACCOUNTS_TRANSACTIONS_COLLECTION,
 } from "./accounts.js";
 import { auth, db, identityToolkitUrl } from "../firebase/config";
-import { assertLocalFirebaseEnvironment } from "../firebase/environment";
+import { assertLocalFirebaseEnvironment, canRunDemoBootstrap } from "../firebase/environment";
 import { calculateLoanValues } from "../utils/loanCalculation";
-import { getLedgerWalletBalance, ledgerHasLoanDisbursementForCustomer } from "../utils/walletLedgerBalance";
 import { notifyLoanCentersChanged } from "../constants/loanCenterStorage";
-import {
-  recordEmiCollectionLedgerEntry,
-  recordLoanDisbursementDeltaLedgerEntry,
-  recordLoanDisbursementLedgerEntry,
-} from "./walletLedger.js";
+import { executeFinancialMutation } from "./financialFunctions.js";
 import {
   hasDuplicateIdentity,
   normalizeCustomerId,
@@ -38,7 +31,6 @@ import {
   validatePhoneNumber,
 } from "../utils/customerValidation";
 import {
-  isActiveCustomerRecord,
   isRecordDeleted,
   isVisibleCustomerRecord,
 } from "../utils/recordFlags";
@@ -47,10 +39,9 @@ import {
   normalizeCollectorKey,
 } from "../utils/employeeCollectionDetails.js";
 import { loadLoanCenters } from "../constants/dayCenters.js";
-import { formatSequentialLoanId, generateLoanRequestId, maxSequentialLoanNumber } from "../utils/loanIds.js";
+import { generateLoanRequestId } from "../utils/loanIds.js";
 import { normalizeCollectionFrequency } from "../utils/loanTimelineDates.js";
 import { isLoanFullyCompleted, paidAmountForLoan } from "../utils/loanCompletion.js";
-import { preserveCustomerDocumentDataUrls } from "../utils/customerDocumentAttachments.js";
 import {
   employeeLoginEmail,
   normalizeUsername,
@@ -58,13 +49,42 @@ import {
   validateAadhaarNumber,
   validateEmployeePhone,
 } from "../utils/employeeManagement.js";
+import { assignedCanonicalCenterIds } from "../utils/centerOwnership.js";
 
 const USERS_COLLECTION = "users";
 const EMPLOYEE_LOGINS_COLLECTION = "employee_logins";
 const ADMIN_EMAIL = "admin@loanweb.com";
-const ADMIN_PASSWORD = "Admin@123";
+const ADMIN_PASSWORD = String(import.meta.env.VITE_LOCAL_ADMIN_PASSWORD || "");
 const ADMIN_EMPLOYEE_ID = "ADM-0001";
 const EMPLOYEE_AUTH_EMAIL_DOMAIN = "@employees.loanweb";
+
+function makeIdempotencyKey(prefix) {
+  const suffix = typeof globalThis.crypto?.randomUUID === "function"
+    ? globalThis.crypto.randomUUID().replace(/-/g, "")
+    : `${Date.now()}${Math.random().toString(36).slice(2, 12)}`;
+  return `${prefix}-${suffix}`.slice(0, 120);
+}
+
+async function loadScopedDocuments(collectionName, additionalConstraints = [], { centerScoped = true } = {}) {
+  if (!auth.currentUser?.uid) throw new Error("Sign in required to load records.");
+  const profileSnap = await getDoc(doc(db, USERS_COLLECTION, auth.currentUser.uid));
+  const profile = profileSnap.exists() ? profileSnap.data() : {};
+  const isAdmin = String(profile.role || "").toLowerCase() === "admin";
+  if (isAdmin) {
+    return (await getDocs(query(collection(db, collectionName), ...additionalConstraints))).docs;
+  }
+  const centerIds = assignedCanonicalCenterIds(profile);
+  if (!centerScoped) {
+    return (await getDocs(query(collection(db, collectionName), ...additionalConstraints))).docs;
+  }
+  if (centerIds.length === 0) return [];
+  if (centerIds.length > 30) throw new Error("Employee center scope exceeds Firestore query limits.");
+  return (await getDocs(query(
+    collection(db, collectionName),
+    ...additionalConstraints,
+    where("centerId", "in", centerIds)
+  ))).docs;
+}
 
 function getConfiguredAdminEmails() {
   const configured = String(import.meta.env.VITE_ADMIN_EMAIL || import.meta.env.VITE_ADMIN_EMAILS || "")
@@ -104,7 +124,7 @@ async function shouldBootstrapAsAdmin(email, loggedInViaEmail) {
 
 /** Default collector / employee account (created on first app load when no user is signed in). */
 const DEMO_EMPLOYEE_EMAIL = "employee@loanweb.com";
-const DEMO_EMPLOYEE_PASSWORD = "Employee@123";
+const DEMO_EMPLOYEE_PASSWORD = String(import.meta.env.VITE_LOCAL_EMPLOYEE_PASSWORD || "");
 const DEMO_EMPLOYEE_DISPLAY_NAME = "Demo Collector";
 const DEMO_EMPLOYEE_ID = "EMP-DEMO01";
 /** Fixed demo customer recreated after bootstrap or finance reset. */
@@ -210,129 +230,19 @@ async function setEmployeeLoginMapping(username, loginEmail, uid) {
   }
 }
 
-async function signInWithPasswordRest(email, password) {
-  const response = await fetch(
-    identityToolkitUrl("accounts:signInWithPassword"),
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        email,
-        password,
-        returnSecureToken: true,
-      }),
-    }
-  );
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new Error(payload?.error?.message || "Unable to sign in.");
-  }
-  return payload;
-}
-
-async function updateAuthPasswordWithIdToken(idToken, password) {
-  const response = await fetch(
-    identityToolkitUrl("accounts:update"),
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        idToken,
-        password,
-        returnSecureToken: true,
-      }),
-    }
-  );
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new Error(payload?.error?.message || "Unable to update password.");
-  }
-  return payload;
-}
-
-async function updateAuthEmailWithIdToken(idToken, email) {
-  const response = await fetch(
-    identityToolkitUrl("accounts:update"),
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        idToken,
-        email,
-        returnSecureToken: true,
-      }),
-    }
-  );
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new Error(payload?.error?.message || "Unable to update login email.");
-  }
-  return payload;
-}
-
-async function migrateEmployeeProfile(authUid, profileData, oldDocId, username, loginEmail) {
-  await setDoc(doc(db, USERS_COLLECTION, authUid), {
-    ...profileData,
-    uid: authUid,
-    email: loginEmail,
-    username: normalizeUsername(username) || profileData.username || "",
-  });
-  if (oldDocId && oldDocId !== authUid) {
-    await deleteDoc(doc(db, USERS_COLLECTION, oldDocId));
-  }
-  if (username) {
-    await setEmployeeLoginMapping(username, loginEmail, authUid);
-  }
-}
-
-function makeEmployeeAliasLoginEmail(username) {
-  const slug = normalizeUsername(username) || "employee";
-  const suffix = Math.random().toString(36).slice(2, 8);
-  return `${slug}.${suffix}@employees.loanweb`;
-}
-
 async function applyEmployeePasswordChange({
-  email,
-  username,
   newPassword,
   profileData,
   employeeDocId,
-  currentPassword = "",
 }) {
-  const loginEmail = username
-    ? await resolveLoginEmail(username)
-    : normalizeText(email).toLowerCase();
-  const trimmedCurrentPassword = String(currentPassword ?? "").trim();
+  return executeFinancialMutation({
+    operation: "employeePasswordMutation",
+    idempotencyKey: makeIdempotencyKey(`employee-password-${employeeDocId}`),
+    employeeId: employeeDocId,
+    password: newPassword,
+    record: profileData,
+  });
 
-  if (trimmedCurrentPassword) {
-    const session = await signInWithPasswordRest(loginEmail, trimmedCurrentPassword);
-    await updateAuthPasswordWithIdToken(session.idToken, newPassword);
-    await migrateEmployeeProfile(session.localId, profileData, employeeDocId, username, loginEmail);
-    return session;
-  }
-
-  try {
-    const existingSession = await signInWithPasswordRest(loginEmail, newPassword);
-    await migrateEmployeeProfile(existingSession.localId, profileData, employeeDocId, username, loginEmail);
-    return existingSession;
-  } catch {
-    // Password differs from the requested value — create or recreate the login account.
-  }
-
-  try {
-    const authResult = await createAuthAccount(loginEmail, newPassword);
-    await migrateEmployeeProfile(authResult.localId, profileData, employeeDocId, username, loginEmail);
-    return authResult;
-  } catch (error) {
-    if (!isAuthEmailExistsError(error)) {
-      throw error;
-    }
-  }
-
-  const aliasEmail = makeEmployeeAliasLoginEmail(username);
-  const authResult = await createAuthAccount(aliasEmail, newPassword);
-  await migrateEmployeeProfile(authResult.localId, profileData, employeeDocId, username, aliasEmail);
-  return authResult;
 }
 
 async function assertEmployeeIdAvailable(employeeId, excludeDocId = "") {
@@ -381,8 +291,8 @@ function maxSequentialCustomerNumber(customerIds = []) {
 
 /** Returns the next available customer ID in the format CX0001. */
 export async function getNextCustomerId() {
-  const snapshot = await getDocs(collection(db, "customers"));
-  const ids = snapshot.docs.flatMap((docSnap) => [docSnap.id, docSnap.data()?.customerId].filter(Boolean));
+  const docs = await loadScopedDocuments("customers");
+  const ids = docs.flatMap((docSnap) => [docSnap.id, docSnap.data()?.customerId].filter(Boolean));
   const max = maxSequentialCustomerNumber(ids);
   const candidate = formatSequentialCustomerId(max + 1);
   await assertCustomerIdAvailable(candidate);
@@ -412,29 +322,22 @@ async function assertCustomerIdAvailable(customerId, excludeId = "") {
 
 /** Returns the next available loan ID in the format RFS0001. */
 export async function getNextLoanId() {
-  const [applicationsSnap, customersSnap, requestsSnap] = await Promise.all([
-    getDocs(collection(db, "loanApplications")),
-    getDocs(collection(db, "customers")),
-    getDocs(collection(db, "loanRequests")).catch(() => null),
-  ]);
-
-  const loanIds = [
-    ...applicationsSnap.docs.map((docSnap) => docSnap.data().applicationId || docSnap.id),
-    ...customersSnap.docs.map((docSnap) => docSnap.data().applicationId),
-    ...(requestsSnap?.docs || []).map((docSnap) => docSnap.data().loanId || docSnap.data().applicationId),
-  ].filter(Boolean);
-
-  return formatSequentialLoanId(maxSequentialLoanNumber(loanIds) + 1);
+  const result = await executeFinancialMutation({ operation: "reserveLoanId" });
+  return result.applicationId;
 }
 
 async function customerHasOutstandingLoan(customerId, excludeApplicationId = "") {
+  return Boolean(await getCustomerLoanRestriction(customerId, excludeApplicationId));
+}
+
+async function getCustomerLoanRestriction(customerId, excludeApplicationId = "") {
   const normalizedCustomerId = normalizeText(customerId);
-  const [customerSnap, applicationsSnap, entriesSnap] = await Promise.all([
+  const [customerSnap, applicationDocs, entryDocs] = await Promise.all([
     getDoc(doc(db, "customers", normalizedCustomerId)),
-    getDocs(query(collection(db, "loanApplications"), where("customerId", "==", normalizedCustomerId))),
-    getDocs(query(collection(db, "customerAmounts"), where("customerId", "==", normalizedCustomerId))),
+    loadScopedDocuments("loanApplications", [where("customerId", "==", normalizedCustomerId)]),
+    loadScopedDocuments("customerAmounts", [where("customerId", "==", normalizedCustomerId)]),
   ]);
-  const loans = applicationsSnap.docs
+  const loans = applicationDocs
     .map((loanDoc) => ({ id: loanDoc.id, ...loanDoc.data() }))
     .filter((loan) => String(loan.applicationId || loan.id || "") !== String(excludeApplicationId || ""));
   const customerLoan = customerSnap.exists() ? customerSnap.data() : null;
@@ -447,20 +350,22 @@ async function customerHasOutstandingLoan(customerId, excludeApplicationId = "")
   ) {
     loans.push(customerLoan);
   }
-  const entries = entriesSnap.docs.map((entryDoc) => entryDoc.data());
-  return loans.some((loan) => !isLoanFullyCompleted(loan, paidAmountForLoan(loan, loans, entries)));
+  const entries = entryDocs.map((entryDoc) => entryDoc.data());
+  for (const loan of loans) {
+    const status = String(loan.approvalStatus || "").toLowerCase();
+    if (status === "pending") return "This customer already has a pending loan application.";
+    if (status === "rejected") continue;
+    if (!isLoanFullyCompleted(loan, paidAmountForLoan(loan, loans, entries))) {
+      return "This customer has an active loan with an outstanding balance.";
+    }
+  }
+  return "";
 }
 
 function makeNotificationId() {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const randomPart = Math.random().toString(36).slice(2, 8).toUpperCase();
   return `NOTI-${datePart}-${randomPart}`;
-}
-
-function makeAuditId() {
-  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const randomPart = Math.random().toString(36).slice(2, 8).toUpperCase();
-  return `AUD-${datePart}-${randomPart}`;
 }
 
 function makeWalletTransactionId() {
@@ -484,8 +389,8 @@ function buildDueDate(disbursementDate, loanWeeks, collectionFrequency) {
 }
 
 async function validateCustomerUniqueness({ customerId, mobileNumber, alternateNumber, identityNumber }) {
-  const snapshot = await getDocs(query(collection(db, "customers")));
-  const customers = snapshot.docs.map((customerDoc) => customerDoc.data());
+  const docs = await loadScopedDocuments("customers");
+  const customers = docs.map((customerDoc) => customerDoc.data());
 
   const phoneError = validatePhoneNumber(mobileNumber, "Mobile number");
   if (phoneError) {
@@ -537,8 +442,18 @@ async function createNotification({
 }) {
   const notificationId = makeNotificationId();
   const now = new Date();
-
-  await setDoc(doc(db, "notifications", notificationId), {
+  let centerId = "";
+  let subCenterId = "";
+  if (customerId) {
+    const customerSnap = await getDoc(doc(db, "customers", normalizeText(customerId)));
+    if (customerSnap.exists()) {
+      centerId = normalizeText(customerSnap.data()?.centerId);
+      subCenterId = normalizeText(customerSnap.data()?.subCenterId);
+    }
+  }
+  await executeFinancialMutation({
+    operation: "notificationMutation",
+    action: "create",
     notificationId,
     type: normalizeText(type),
     title: normalizeText(title),
@@ -547,9 +462,9 @@ async function createNotification({
     customerId: normalizeText(customerId),
     customerName: normalizeText(customerName),
     relatedId: normalizeText(relatedId),
+    ...(centerId ? { centerId } : {}),
+    ...(subCenterId ? { subCenterId } : {}),
     status: normalizeText(status) || "unread",
-    createdAt: serverTimestamp(),
-    submittedAt: now.toISOString(),
   });
 
   return {
@@ -563,28 +478,19 @@ async function createAuditLog({
   entityType,
   entityId,
   message,
-  actorName = "System",
-  actorRole = "admin",
+  actorName: _actorName = "System",
+  actorRole: _actorRole = "admin",
 }) {
-  const auditId = makeAuditId();
-  const now = new Date();
-
-  await setDoc(doc(db, "auditLogs", auditId), {
-    auditId,
+  // The server derives the caller identity and role from the authenticated
+  // profile. Display values supplied here are deliberately not trusted.
+  const result = await executeFinancialMutation({
+    operation: "recordAudit",
     action: normalizeText(action),
     entityType: normalizeText(entityType),
     entityId: normalizeText(entityId),
     message: normalizeText(message),
-    actorName: normalizeText(actorName) || "System",
-    actorRole: normalizeText(actorRole) || "admin",
-    createdAt: serverTimestamp(),
-    submittedAt: now.toISOString(),
   });
-
-  return {
-    auditId,
-    submittedAt: now.toISOString(),
-  };
+  return { auditId: result.auditId };
 }
 
 async function buildLoanApplicationRecord({
@@ -646,7 +552,10 @@ async function buildLoanApplicationRecord({
 }) {
   const now = new Date();
   const finalCustomerId = customerId || (await makeCustomerId());
-  const finalApplicationId = applicationId || (await getNextLoanId());
+  // Loan IDs are reserved by the trusted loanApplicationMutation Callable.
+  // Leave this blank for new applications; the server assigns the next ID in
+  // the same transaction that creates the application and customer projection.
+  const finalApplicationId = normalizeText(applicationId);
   const preset = {
     id: loanPresetId,
     loanAmount: loanPresetLoanAmount,
@@ -732,17 +641,6 @@ async function buildLoanApplicationRecord({
   };
 }
 
-function isAuthEmailExistsError(error) {
-  const message = String(error?.message || "");
-  const code = String(error?.code || "");
-  return (
-    code === "EMAIL_EXISTS" ||
-    message === "EMAIL_EXISTS" ||
-    message.includes("EMAIL_EXISTS") ||
-    message.toLowerCase().includes("already registered")
-  );
-}
-
 async function createAuthAccount(email, password) {
   const response = await fetch(
     identityToolkitUrl("accounts:signUp"),
@@ -824,39 +722,10 @@ async function ensureAdminProfileForUid(uid, email = ADMIN_EMAIL) {
     if (message.includes("permission") || message.includes("Permission")) {
       throw new Error(
         "Could not save the admin profile. Deploy Firestore rules: firebase deploy --only firestore:rules"
-      );
+      , { cause: profileError });
     }
     throw profileError;
   }
-}
-
-async function fetchLedgerWalletBalanceAndRows() {
-  const uid = auth.currentUser?.uid;
-  if (!uid) {
-    throw new Error("You must be signed in to manage loans or the wallet.");
-  }
-  const [wSnap, cSnap, eSnap, uSnap] = await Promise.all([
-    getDocs(collection(db, "walletTransactions")),
-    getDocs(collection(db, "customers")),
-    getDocs(collection(db, "customerAmounts")),
-    getDoc(doc(db, USERS_COLLECTION, uid)),
-  ]);
-  const walletRows = wSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  walletRows.sort((a, b) => {
-    const ta = new Date(a.submittedAt || 0).getTime();
-    const tb = new Date(b.submittedAt || 0).getTime();
-    if (ta !== tb) return ta - tb;
-    return String(a.transactionId || a.id).localeCompare(String(b.transactionId || b.id));
-  });
-  const customers = cSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  const entries = eSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  const opening = Number(uSnap.data()?.preferences?.cashInHandOpening ?? 0) || 0;
-  const balance = getLedgerWalletBalance(walletRows, customers, entries, opening);
-  return { balance, walletRows, customers, entries, opening };
-}
-
-function formatInr(n) {
-  return `₹${Number(n || 0).toLocaleString("en-IN")}`;
 }
 
 async function ensureDemoEmployeeProfileForUid(uid) {
@@ -938,6 +807,7 @@ async function releaseBootstrapAuthSession(expectedEmail) {
 
 /** @returns {Promise<boolean>} true if admin account exists and profile is OK (or was just created). */
 async function seedAdminUser() {
+  if (!ADMIN_PASSWORD) throw new Error("Local admin bootstrap password is not configured.");
   try {
     const credential = await signInWithEmailAndPassword(auth, ADMIN_EMAIL, ADMIN_PASSWORD);
     await ensureAdminProfileForUid(credential.user.uid);
@@ -949,7 +819,7 @@ async function seedAdminUser() {
       console.warn(
         "[loan-web] Admin password does not match the default in code. In Firebase Console → Authentication, reset the password for",
         ADMIN_EMAIL,
-        "or change ADMIN_PASSWORD in src/services/userAuth.js to match your project."
+        "or configure VITE_LOCAL_ADMIN_PASSWORD for the emulator session."
       );
       return false;
     }
@@ -997,6 +867,7 @@ async function seedAdminUser() {
 
 /** @returns {Promise<boolean>} true if demo employee exists and profile is OK (or was just created). */
 async function seedDemoEmployeeUser() {
+  if (!DEMO_EMPLOYEE_PASSWORD) throw new Error("Local employee bootstrap password is not configured.");
   try {
     const credential = await signInWithEmailAndPassword(auth, DEMO_EMPLOYEE_EMAIL, DEMO_EMPLOYEE_PASSWORD);
     await ensureDemoEmployeeProfileForUid(credential.user.uid);
@@ -1008,7 +879,7 @@ async function seedDemoEmployeeUser() {
       console.warn(
         "[loan-web] Demo employee password does not match the default. Reset in Firebase Console for",
         DEMO_EMPLOYEE_EMAIL,
-        "or change DEMO_EMPLOYEE_PASSWORD in src/services/userAuth.js."
+        "or configure VITE_LOCAL_EMPLOYEE_PASSWORD for the emulator session."
       );
       return false;
     }
@@ -1109,6 +980,9 @@ function markDemoCustomerReseededThisSession() {
  * Runs at most once per browser tab session to reduce Firebase "too many attempts" rate limits.
  */
 export async function seedDefaultAccounts() {
+  if (!canRunDemoBootstrap()) {
+    throw new Error("Demo account bootstrap is available only on the local Firebase Emulator.");
+  }
   if (Capacitor.isNativePlatform()) {
     return;
   }
@@ -1163,7 +1037,7 @@ export async function loginWithRole({ email, password }) {
       const loginHint = loggedInViaEmail
         ? "Check your admin email and password."
         : `Sign in with your username "${normalizeUsername(identifier)}" and the password set by your admin (case-sensitive).`;
-      throw new Error(`Invalid username or password. ${loginHint}`);
+      throw new Error(`Invalid username or password. ${loginHint}`, { cause: authError });
     }
     if (code === "auth/user-not-found") {
       const identifier = normalizeText(email);
@@ -1174,16 +1048,16 @@ export async function loginWithRole({ email, password }) {
         loggedInViaEmail
           ? `No admin account found for ${loginTarget}. Check the email or create the admin user in Firebase Authentication.`
           : `No login account found for username "${loginTarget}". Ask your admin to create your employee login from the Employee page.`
-      );
+      , { cause: authError });
     }
     if (code === "auth/too-many-requests") {
       throw new Error(
         "Firebase has temporarily limited sign-ins from this device or network (often 15–60 minutes). " +
           "Wait before trying again, use another network or device, or reset the password in Firebase Console → Authentication. " +
           "Refreshing the login page repeatedly can also trigger this limit."
-      );
+      , { cause: authError });
     }
-    throw new Error(authError?.message || "Login failed");
+    throw new Error(authError?.message || "Login failed", { cause: authError });
   }
 
   const profileRef = doc(db, USERS_COLLECTION, credential.user.uid);
@@ -1198,7 +1072,7 @@ export async function loginWithRole({ email, password }) {
         loggedInViaEmail
           ? "Could not load your admin profile. Sign in with your configured admin email (e.g. ruthra@loanweb.com), then deploy Firestore rules: firebase deploy --only firestore:rules"
           : "Could not load your employee profile. Ask an admin to open the Employee page, edit your account, set your password again, and save."
-      );
+      , { cause: profileError });
     }
     throw profileError;
   }
@@ -1383,36 +1257,27 @@ export async function createManagedEmployee({
     throw new Error("Password must be at least 6 characters.");
   }
   const centers = finalizeAssignedCenters(assignedCenters);
-  const authResult = await createAuthAccount(normalizedEmail, loginPassword);
-
-  await setDoc(doc(db, USERS_COLLECTION, authResult.localId), {
-    uid: authResult.localId,
+  const provisioned = await executeFinancialMutation({
+    operation: "provisionEmployee",
+    idempotencyKey: `employee-provision-${normalizedEmail.replace(/[^A-Za-z0-9_-]/g, "-")}`.slice(0, 120),
     email: normalizedEmail,
-    username: normalizedUsername,
-    loginPassword,
-    role: "employee",
-    displayName: normalizeText(displayName),
-    secondName: normalizeText(secondName),
-    phone: normalizePhoneNumber(phone),
-    aadhaarNumber: String(aadhaarNumber || "").replace(/\D/g, ""),
-    assignedCenters: centers,
-    location: centers[0] || "",
-    employeeStatus: normalizeEmployeeStatus(employeeStatus),
-    employeeId: normalizedEmployeeId,
-    createdAt: serverTimestamp(),
+    password: loginPassword,
+    record: {
+      email: normalizedEmail,
+      username: normalizedUsername,
+      role: "employee",
+      displayName: normalizeText(displayName),
+      secondName: normalizeText(secondName),
+      phone: normalizePhoneNumber(phone),
+      aadhaarNumber: String(aadhaarNumber || "").replace(/\D/g, ""),
+      assignedCenters: centers,
+      location: centers[0] || "",
+      employeeStatus: normalizeEmployeeStatus(employeeStatus),
+      employeeId: normalizedEmployeeId,
+    },
   });
-  await setEmployeeLoginMapping(normalizedUsername, normalizedEmail, authResult.localId);
-
-  await createAuditLog({
-    action: "create_employee",
-    entityType: "user",
-    entityId: authResult.localId,
-    message: `${[normalizeText(displayName), normalizeText(secondName)].filter(Boolean).join(" ") || normalizedUsername} (${normalizedEmployeeId}) was created${centers.length ? ` with centres ${centers.join(", ")}` : " without centres yet"}.`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
-
-  return { id: authResult.localId, employeeId: normalizedEmployeeId, username: normalizedUsername };
+  await setEmployeeLoginMapping(normalizedUsername, normalizedEmail, provisioned.uid);
+  return { id: provisioned.uid, employeeId: normalizedEmployeeId, username: normalizedUsername };
 }
 
 export async function createEmployeeProfile({
@@ -1431,8 +1296,7 @@ export async function createEmployeeProfile({
   }
   const employeeId = makeEmployeeId();
   const profileRef = doc(collection(db, USERS_COLLECTION));
-
-  await setDoc(profileRef, {
+  const profileRecord = {
     email: normalizedEmail,
     role: "employee",
     displayName: normalizeText(name),
@@ -1442,16 +1306,12 @@ export async function createEmployeeProfile({
     joiningDate: normalizeText(joiningDate),
     employeeStatus: normalizeEmployeeStatus(employeeStatus),
     employeeId,
-    createdAt: serverTimestamp(),
-  });
-
-  await createAuditLog({
-    action: "create_employee_profile",
-    entityType: "user",
-    entityId: profileRef.id,
-    message: `${normalizeText(name) || normalizedEmail} was added to the employee register.`,
-    actorName: "Admin",
-    actorRole: "admin",
+  };
+  await executeFinancialMutation({
+    operation: "employeeMutation",
+    action: "createProfile",
+    employeeId: profileRef.id,
+    record: profileRecord,
   });
 
   return {
@@ -1472,14 +1332,17 @@ export async function createEmployeeAccount({
   joiningDate = "",
   employeeStatus = "active",
 }) {
+  if (!auth.currentUser) {
+    throw new Error("Only a signed-in administrator can provision employee accounts.");
+  }
   const loginPassword = String(password ?? "").trim() || `Emp@${Math.random().toString(36).slice(2, 10)}!1`;
   if (loginPassword.length < 6) {
     throw new Error("Password must be at least 6 characters.");
   }
 
   const usernameCandidate = normalizeUsername(username || (!String(email).includes("@") ? email : ""));
-  let normalizedUsername = "";
-  let normalizedEmail = "";
+  let normalizedUsername;
+  let normalizedEmail;
 
   if (usernameCandidate) {
     normalizedUsername = await assertUsernameAvailable(usernameCandidate);
@@ -1489,38 +1352,32 @@ export async function createEmployeeAccount({
     normalizedUsername = normalizeUsername(normalizedEmail.split("@")[0] || "");
   }
 
-  const authResult = await createAuthAccount(normalizedEmail, loginPassword);
   const employeeId = makeEmployeeId();
 
-  await setDoc(doc(db, USERS_COLLECTION, authResult.localId), {
-    uid: authResult.localId,
+  const provisioned = await executeFinancialMutation({
+    operation: "provisionEmployee",
+    idempotencyKey: `employee-provision-${normalizedEmail.replace(/[^A-Za-z0-9_-]/g, "-")}`.slice(0, 120),
     email: normalizedEmail,
-    username: normalizedUsername,
-    role: normalizeText(role) || "employee",
-    displayName: normalizeText(name),
-    phone: normalizeText(phone),
-    address: normalizeText(address),
-    location: normalizeText(location),
-    joiningDate: normalizeText(joiningDate),
-    employeeStatus: normalizeEmployeeStatus(employeeStatus),
-    employeeId,
-    createdAt: serverTimestamp(),
+    password: loginPassword,
+    record: {
+      email: normalizedEmail,
+      username: normalizedUsername,
+      role: normalizeText(role) || "employee",
+      displayName: normalizeText(name),
+      phone: normalizeText(phone),
+      address: normalizeText(address),
+      location: normalizeText(location),
+      joiningDate: normalizeText(joiningDate),
+      employeeStatus: normalizeEmployeeStatus(employeeStatus),
+      employeeId,
+    },
   });
   if (normalizedUsername) {
-    await setEmployeeLoginMapping(normalizedUsername, normalizedEmail, authResult.localId);
+    await setEmployeeLoginMapping(normalizedUsername, normalizedEmail, provisioned.uid);
   }
 
-  await createAuditLog({
-    action: "create_user",
-    entityType: "user",
-    entityId: authResult.localId,
-    message: `${name || email} account was created with role ${role}.`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
-
   return {
-    uid: authResult.localId,
+    uid: provisioned.uid,
     employeeId,
     username: normalizedUsername,
     loginUsername: normalizedUsername,
@@ -1608,13 +1465,10 @@ export async function updateEmployeeAdmin(employeeDocId, payload) {
     nextEmail ||
     current.email ||
     employeeLoginEmail(usernameForLogin || "employee");
-
   if (nextPassword) {
     if (nextPassword.length < 6) {
       throw new Error("Password must be at least 6 characters.");
     }
-
-    normalizedPayload.loginPassword = nextPassword;
 
     const mergedProfile = {
       ...current,
@@ -1624,35 +1478,28 @@ export async function updateEmployeeAdmin(employeeDocId, payload) {
     };
 
     await applyEmployeePasswordChange({
-      email: emailForAuth,
-      username: usernameForLogin,
       newPassword: nextPassword,
-      currentPassword: payload.currentPassword,
       profileData: mergedProfile,
       employeeDocId,
     });
   } else if (usernameChanged) {
-    await updateDoc(userRef, {
-      ...normalizedPayload,
-      loginPassword: current.loginPassword || "",
+    await executeFinancialMutation({
+      operation: "employeeMutation",
+      action: "updateProfile",
+      employeeId: employeeDocId,
+      record: normalizedPayload,
     });
     if (usernameForLogin && current.uid) {
       await setEmployeeLoginMapping(usernameForLogin, emailForAuth, current.uid);
     }
   } else {
-    await updateDoc(userRef, {
-      ...normalizedPayload,
-      loginPassword: current.loginPassword || "",
+    await executeFinancialMutation({
+      operation: "employeeMutation",
+      action: "updateProfile",
+      employeeId: employeeDocId,
+      record: normalizedPayload,
     });
   }
-  await createAuditLog({
-    action: "update_employee",
-    entityType: "user",
-    entityId: employeeDocId,
-    message: `${normalizedPayload.displayName || "Employee"} profile was updated by admin.`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
   const updatedSnap = await getDoc(userRef);
   return updatedSnap.exists() ? updatedSnap.data() : null;
 }
@@ -1669,42 +1516,14 @@ export async function updateEmployeeCenters(employeeDocId, assignedCenters = [])
   if (!currentSnap.exists()) {
     throw new Error("Employee record was not found.");
   }
-  const current = currentSnap.data();
   const centers = finalizeAssignedCenters(assignedCenters);
 
   // Source of truth for scoping/reports lives on the user profile.
-  await updateDoc(userRef, {
-    assignedCenters: centers,
-    location: centers[0] || "",
-    updatedAt: serverTimestamp(),
-  });
-
-  // Best-effort mirror into the dedicated employee_centers table. This is
-  // optional bookkeeping: if its security rule has not been deployed yet the
-  // write is denied, but the assignment above already succeeded, so we must
-  // not fail the whole operation here.
-  try {
-    await setDoc(doc(db, EMPLOYEE_CENTERS_COLLECTION, employeeDocId), {
-      employeeDocId,
-      employeeId: current.employeeId || "",
-      username: current.username || "",
-      centers,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (mirrorError) {
-    console.warn(
-      "[loan-web] employee_centers mirror skipped (deploy firestore rules to enable):",
-      mirrorError?.message || mirrorError
-    );
-  }
-
-  await createAuditLog({
-    action: "assign_employee_centers",
-    entityType: "user",
-    entityId: employeeDocId,
-    message: `${current.displayName || current.username || "Employee"} centres set to ${centers.length ? centers.join(", ") : "none"}.`,
-    actorName: "Admin",
-    actorRole: "admin",
+  await executeFinancialMutation({
+    operation: "employeeMutation",
+    action: "updateCenters",
+    employeeId: employeeDocId,
+    record: { assignedCenters: centers, location: centers[0] || "" },
   });
 
   const updatedSnap = await getDoc(userRef);
@@ -1733,18 +1552,11 @@ export async function assignEmployeeMonthlySalary(employeeDocId, monthlySalary) 
     throw new Error("Salary can only be assigned to active employees.");
   }
 
-  await updateDoc(userRef, {
-    monthlySalary: amount,
-    updatedAt: serverTimestamp(),
-  });
-
-  await createAuditLog({
-    action: "assign_employee_monthly_salary",
-    entityType: "user",
-    entityId: employeeDocId,
-    message: `Monthly salary set to ${amount} for ${current.displayName || current.employeeId || "employee"}.`,
-    actorName: "Admin",
-    actorRole: "admin",
+  await executeFinancialMutation({
+    operation: "employeeMutation",
+    action: "assignSalary",
+    employeeId: employeeDocId,
+    record: { monthlySalary: amount },
   });
 
   const updatedSnap = await getDoc(userRef);
@@ -1765,14 +1577,11 @@ export async function updateEmployeeStatus(employeeDocId, employeeStatus) {
   const userRef = doc(db, USERS_COLLECTION, employeeDocId);
   const normalizedStatus = normalizeEmployeeStatus(employeeStatus);
 
-  await updateDoc(userRef, { employeeStatus: normalizedStatus });
-  await createAuditLog({
-    action: "update_employee_status",
-    entityType: "user",
-    entityId: employeeDocId,
-    message: `Employee status set to ${normalizedStatus}.`,
-    actorName: "Admin",
-    actorRole: "admin",
+  await executeFinancialMutation({
+    operation: "employeeMutation",
+    action: "updateStatus",
+    employeeId: employeeDocId,
+    record: { employeeStatus: normalizedStatus },
   });
   const updatedSnap = await getDoc(userRef);
   return updatedSnap.exists() ? updatedSnap.data() : null;
@@ -1817,22 +1626,13 @@ export async function promoteCollectorToEmployeeProfile({
 }
 
 export async function updateUserProfile(userId, payload) {
-  const userRef = doc(db, USERS_COLLECTION, userId);
   const normalizedPayload = {
     displayName: normalizeText(payload.displayName),
     phone: normalizeText(payload.phone),
     location: normalizeText(payload.location),
   };
-
-  await updateDoc(userRef, normalizedPayload);
-  await createAuditLog({
-    action: "update_profile",
-    entityType: "user",
-    entityId: userId,
-    message: `${normalizedPayload.displayName || "User"} profile was updated.`,
-    actorName: normalizedPayload.displayName || "User",
-    actorRole: "user",
-  });
+  await executeFinancialMutation({ operation: "profileMutation", userId, record: normalizedPayload });
+  const userRef = doc(db, USERS_COLLECTION, userId);
   const updatedSnap = await getDoc(userRef);
   return updatedSnap.exists() ? updatedSnap.data() : null;
 }
@@ -2117,102 +1917,22 @@ export async function upsertLoanApplication({
     rescheduleReason,
   });
 
-  const customerRef = doc(db, "customers", record.customerId);
-  const applicationRef = doc(db, "loanApplications", record.applicationId);
-  const [customerSnap, applicationSnap] = await Promise.all([getDoc(customerRef), getDoc(applicationRef)]);
-
-  const newPrincipal = Math.round(Number(record.loanAmount || 0));
-  const prior = customerSnap.exists() ? customerSnap.data() : null;
-  const priorPrincipal = prior ? Math.round(Number(prior.loanAmount || 0)) : 0;
-  const priorApplicationId = prior ? String(prior.applicationId || "") : "";
-  const priorPayable = prior ? Number(prior.totalPayable || 0) : 0;
-  if (priorApplicationId && priorPrincipal > 0 && priorPayable > 0 && priorApplicationId !== record.applicationId &&
-      await customerHasOutstandingLoan(record.customerId, record.applicationId)) {
-    throw new Error("This customer already has a loan.");
-  }
-  const isRepeatLoan = Boolean(priorApplicationId && priorApplicationId !== record.applicationId && !applicationSnap.exists());
-  const principalDelta = newPrincipal - priorPrincipal;
-
-  if (prior) {
-    preserveCustomerDocumentDataUrls(record, prior);
-    if (prior.approvalStatus) record.approvalStatus = prior.approvalStatus;
-    if (prior.loanApprovedAt != null) record.loanApprovedAt = prior.loanApprovedAt;
-  } else if (applicationSnap.exists()) {
-    const priorApp = applicationSnap.data();
-    if (priorApp.approvalStatus) record.approvalStatus = priorApp.approvalStatus;
-    if (priorApp.loanApprovedAt != null) record.loanApprovedAt = priorApp.loanApprovedAt;
-  }
-
-  if (isRepeatLoan) {
-    record.approvalStatus = "pending";
-    record.loanApprovedAt = null;
-  }
-
-  const effectiveStatus = String(record.approvalStatus || "").trim().toLowerCase();
-  if (effectiveStatus === "approved" && principalDelta > 0) {
-    const { balance } = await fetchLedgerWalletBalanceAndRows();
-    if (balance < principalDelta) {
-      throw new Error(
-        `Insufficient wallet balance. Available ${formatInr(balance)}; this change needs ${formatInr(principalDelta)} more principal than the amount already on file. Reduce the loan or add investor capital.`
-      );
-    }
-  }
-
-  const customerRecord = isRepeatLoan
-    ? { ...record, approvalStatus: prior.approvalStatus || "approved", loanApprovedAt: prior.loanApprovedAt ?? null }
-    : record;
-
-  if (customerSnap.exists()) {
-    await updateDoc(customerRef, customerRecord);
-  } else {
-    await setDoc(customerRef, record);
-  }
-
-  if (applicationSnap.exists()) {
-    await updateDoc(applicationRef, record);
-  } else {
-    await setDoc(applicationRef, record);
-  }
-
-  await createAuditLog({
-    action: customerSnap.exists() || applicationSnap.exists() ? "update_loan" : "create_loan",
-    entityType: "loan",
-    entityId: record.applicationId,
-    message: `${record.customerName || "Customer"} loan record was ${customerSnap.exists() || applicationSnap.exists() ? "updated" : "created"}.`,
-    actorName: "Admin",
-    actorRole: "admin",
+  const recordPayload = { ...record };
+  delete recordPayload.createdAt;
+  const result = await executeFinancialMutation({
+    operation: "loanApplicationMutation",
+    action: applicationId ? "update" : "create",
+    applicationId: normalizeText(applicationId),
+    record: recordPayload,
   });
 
-  if (effectiveStatus === "approved" && newPrincipal > 0) {
-    const { walletRows } = await fetchLedgerWalletBalanceAndRows();
-    const cid = record.customerId;
-    const name = record.customerName || cid;
-    const dateIso =
-      record.disbursementDate || record.loanApprovedAt || new Date().toISOString().slice(0, 10);
-    if (priorPrincipal <= 0 && !ledgerHasLoanDisbursementForCustomer(walletRows, cid)) {
-      await recordLoanDisbursementLedgerEntry({
-        customerId: cid,
-        customerName: name,
-        principalAmount: newPrincipal,
-        disbursementDateIso: dateIso,
-      });
-    } else if (principalDelta > 0) {
-      await recordLoanDisbursementDeltaLedgerEntry({
-        customerId: cid,
-        customerName: name,
-        deltaAmount: principalDelta,
-        disbursementDateIso: dateIso,
-      });
-    }
-  }
-
   return {
-    customerId: record.customerId,
-    applicationId: record.applicationId,
-    submittedAt: record.submittedAt,
+    customerId: result.customerId,
+    applicationId: result.applicationId,
+    submittedAt: result.submittedAt || record.submittedAt,
     weeklyDue: record.weeklyDue,
     totalPayable: record.totalPayable,
-    mode: customerSnap.exists() || applicationSnap.exists() ? "updated" : "created",
+    mode: result.created ? "created" : "updated",
   };
 }
 
@@ -2300,6 +2020,8 @@ export async function createCustomer({
   selectedDay = "",
   parentCenterLabel = "",
   subCenterLabel = "",
+  centerId = "",
+  subCenterId = "",
   crifDemoEligibility = null,
   lastEligibilityCheckedAt = "",
   createdByUid = "",
@@ -2319,7 +2041,7 @@ export async function createCustomer({
       ? { ...crifDemoEligibility, demoInternalReference }
       : null;
 
-  await setDoc(doc(db, "customers", customerId), {
+  const customerRecord = {
     customerId,
     customerName: normalizeText(customerName),
     mobileNumber: normalizePhoneNumber(mobileNumber),
@@ -2338,6 +2060,8 @@ export async function createCustomer({
     selectedDay: normalizeText(selectedDay),
     parentCenterLabel: normalizeText(parentCenterLabel),
     subCenterLabel: normalizeText(subCenterLabel),
+    ...(normalizeText(centerId) ? { centerId: normalizeText(centerId) } : {}),
+    ...(normalizeText(subCenterId) ? { subCenterId: normalizeText(subCenterId) } : {}),
     loanAmount: "",
     loanWeeks: "",
     weeklyDue: "",
@@ -2386,68 +2110,23 @@ export async function createCustomer({
           lastEligibilityCheckedAt: normalizeText(lastEligibilityCheckedAt) || crifDemoEligibility.checkedAt || "",
         }
       : {}),
-  });
-
-  const actorName = normalizeText(createdByEmployeeName) || "Admin";
-  const actorRole = createdByUid ? "employee" : "admin";
-  const displayName = normalizeText(customerName) || "Customer";
-
-  await createNotification({
-    type: "approval_notification",
-    title: "New customer submitted",
-    message: createdByUid
-      ? `${displayName} (${customerId}) was added by ${actorName} and is pending review.`
-      : `${displayName} (${customerId}) was created and is pending review.`,
-    audienceRole: "admin",
-    customerId,
-    customerName: displayName,
-    relatedId: customerId,
-  });
-
-  if (createdByUid) {
-    await createNotification({
-      type: "approval_notification",
-      title: "Customer submitted",
-      message: `${displayName} (${customerId}) was saved and is pending admin approval.`,
-      audienceRole: "employee",
-      customerId,
-      customerName: displayName,
-      relatedId: customerId,
-    });
-  }
-
-  await createAuditLog({
-    action: "create_customer",
-    entityType: "customer",
-    entityId: customerId,
-    message: `${displayName} record was created.`,
-    actorName,
-    actorRole,
-  });
+  };
+  const customerPayload = { ...customerRecord };
+  delete customerPayload.createdAt;
+  await executeFinancialMutation({ operation: "customerCreate", customerId, record: customerPayload });
 
   return { customerId };
 }
 
-export async function approveCustomer(customerId, { reviewerName = "Admin" } = {}) {
+export async function approveCustomer(customerId) {
   const normalizedId = normalizeCustomerId(customerId);
-  const customerRef = doc(db, "customers", normalizedId);
-  const customerSnap = await getDoc(customerRef);
+  const customerSnap = await getDoc(doc(db, "customers", normalizedId));
   if (!customerSnap.exists()) {
     throw new Error("Customer not found.");
   }
-
   const customer = customerSnap.data();
-  if (String(customer.approvalStatus || "").toLowerCase() !== "pending") {
-    throw new Error("Only pending customers can be approved.");
-  }
-
-  const approvedAt = new Date().toISOString();
   const displayName = normalizeText(customer.customerName) || "Customer";
-
-  await updateDoc(customerRef, {
-    approvalStatus: "approved",
-    customerApprovedAt: approvedAt,
-  });
+  const result = await executeFinancialMutation({ operation: "customerApproval", action: "approve", customerId: normalizedId });
 
   await createNotification({
     type: "approval_notification",
@@ -2459,42 +2138,19 @@ export async function approveCustomer(customerId, { reviewerName = "Admin" } = {
     relatedId: normalizedId,
   });
 
-  await createAuditLog({
-    action: "approve_customer",
-    entityType: "customer",
-    entityId: normalizedId,
-    message: `${displayName} was approved.`,
-    actorName: normalizeText(reviewerName) || "Admin",
-    actorRole: "admin",
-  });
-
-  return { customerId: normalizedId, approvedAt };
+  return { customerId: normalizedId, approvedAt: result.approvedAt };
 }
 
-export async function rejectCustomer(customerId, { rejectionNote = "", reviewerName = "Admin" } = {}) {
+export async function rejectCustomer(customerId, { rejectionNote = "" } = {}) {
   const normalizedId = normalizeCustomerId(customerId);
-  const customerRef = doc(db, "customers", normalizedId);
-  const customerSnap = await getDoc(customerRef);
+  const customerSnap = await getDoc(doc(db, "customers", normalizedId));
   if (!customerSnap.exists()) {
     throw new Error("Customer not found.");
   }
-
   const customer = customerSnap.data();
-  if (String(customer.approvalStatus || "").toLowerCase() !== "pending") {
-    throw new Error("Only pending customers can be rejected.");
-  }
-
-  const rejectedAt = new Date().toISOString();
   const note = normalizeText(rejectionNote);
   const displayName = normalizeText(customer.customerName) || "Customer";
-
-  await updateDoc(customerRef, {
-    approvalStatus: "rejected",
-    customerRejectedAt: rejectedAt,
-    isArchived: true,
-    archivedAt: rejectedAt,
-    ...(note ? { customerRejectionNote: note } : {}),
-  });
+  const result = await executeFinancialMutation({ operation: "customerApproval", action: "reject", customerId: normalizedId, rejectionNote: note });
 
   await createNotification({
     type: "approval_notification",
@@ -2506,16 +2162,7 @@ export async function rejectCustomer(customerId, { rejectionNote = "", reviewerN
     relatedId: normalizedId,
   });
 
-  await createAuditLog({
-    action: "reject_customer",
-    entityType: "customer",
-    entityId: normalizedId,
-    message: `${displayName} was rejected.`,
-    actorName: normalizeText(reviewerName) || "Admin",
-    actorRole: "admin",
-  });
-
-  return { customerId: normalizedId, rejectedAt };
+  return { customerId: normalizedId, rejectedAt: result.rejectedAt };
 }
 
 /**
@@ -2528,53 +2175,13 @@ export async function renameCustomerId(oldId, newId) {
   if (normalizedOld === normalizedNew) {
     return normalizedNew;
   }
-
-  const oldRef = doc(db, "customers", normalizedOld);
-  const oldSnap = await getDoc(oldRef);
-  if (!oldSnap.exists()) {
-    throw new Error("Customer record not found.");
-  }
-  const data = oldSnap.data();
-
-  const [appsSnap, amountsSnap, walletSnap, notificationsSnap] = await Promise.all([
-    getDocs(query(collection(db, "loanApplications"), where("customerId", "==", normalizedOld))),
-    getDocs(query(collection(db, "customerAmounts"), where("customerId", "==", normalizedOld))),
-    getDocs(query(collection(db, "walletTransactions"), where("customerId", "==", normalizedOld))),
-    getDocs(query(collection(db, "notifications"), where("customerId", "==", normalizedOld))),
-  ]);
-
-  const batch = writeBatch(db);
-  batch.set(doc(db, "customers", normalizedNew), { ...data, customerId: normalizedNew });
-  appsSnap.forEach((appDoc) => batch.update(appDoc.ref, { customerId: normalizedNew }));
-  amountsSnap.forEach((amountDoc) => batch.update(amountDoc.ref, { customerId: normalizedNew }));
-  notificationsSnap.forEach((noteDoc) => batch.update(noteDoc.ref, { customerId: normalizedNew }));
-  walletSnap.forEach((walletDoc) => {
-    if (walletDoc.id === `loan-disb-${normalizedOld}`) {
-      const newDisbId = `loan-disb-${normalizedNew}`;
-      batch.set(doc(db, "walletTransactions", newDisbId), {
-        ...walletDoc.data(),
-        customerId: normalizedNew,
-        transactionId: newDisbId,
-      });
-      batch.delete(walletDoc.ref);
-    } else {
-      batch.update(walletDoc.ref, { customerId: normalizedNew });
-    }
+  const result = await executeFinancialMutation({
+    operation: "customerMutation",
+    action: "rename",
+    customerId: normalizedOld,
+    newCustomerId: normalizedNew,
   });
-  batch.delete(oldRef);
-
-  await batch.commit();
-
-  await createAuditLog({
-    action: "rename_customer_id",
-    entityType: "customer",
-    entityId: normalizedNew,
-    message: `Customer ID changed from ${normalizedOld} to ${normalizedNew}.`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
-
-  return normalizedNew;
+  return result.customerId;
 }
 
 export async function listCustomers() {
@@ -2582,9 +2189,7 @@ export async function listCustomers() {
     throw new Error("Sign in required to load customers.");
   }
   const loadCustomers = async () => {
-    const customersQuery = query(collection(db, "customers"));
-    const snapshot = await getDocs(customersQuery);
-    return snapshot.docs;
+    return loadScopedDocuments("customers");
   };
 
   await auth.currentUser.getIdToken();
@@ -2619,49 +2224,6 @@ export async function listCustomers() {
     });
 }
 
-const DELETED_CUSTOMERS_COLLECTION = "deletedCustomers";
-
-async function resolveCustomerDoc(customerId, firestoreDocId, { allowDeleted = false } = {}) {
-  const normalizedInputId = normalizeText(customerId);
-  const normalizedDocId = normalizeText(firestoreDocId);
-
-  const fromSnap = (docSnap) => {
-    const data = docSnap.data();
-    if (!allowDeleted && isRecordDeleted(data)) {
-      throw new Error("Customer was already deleted.");
-    }
-    const canonicalId = normalizeText(data.customerId) || docSnap.id;
-    return { customerRef: docSnap.ref, customerData: data, canonicalId };
-  };
-
-  if (normalizedDocId) {
-    const byDocIdSnap = await getDoc(doc(db, "customers", normalizedDocId));
-    if (byDocIdSnap.exists()) {
-      return fromSnap(byDocIdSnap);
-    }
-  }
-
-  if (normalizedInputId) {
-    const byCustomerIdSnap = await getDoc(doc(db, "customers", normalizedInputId));
-    if (byCustomerIdSnap.exists()) {
-      return fromSnap(byCustomerIdSnap);
-    }
-
-    const fieldQuery = await getDocs(
-      query(collection(db, "customers"), where("customerId", "==", normalizedInputId))
-    );
-    if (!fieldQuery.empty) {
-      return fromSnap(fieldQuery.docs[0]);
-    }
-  }
-
-  throw new Error("Customer not found.");
-}
-
-async function resolveCustomerDocForDelete(customerId, firestoreDocId) {
-  return resolveCustomerDoc(customerId, firestoreDocId, { allowDeleted: false });
-}
-
 async function assertAdminActor(actorRole) {
   if (actorRole === "admin") return;
   const uid = auth.currentUser?.uid;
@@ -2673,28 +2235,6 @@ async function assertAdminActor(actorRole) {
     throw new Error("Only administrators can delete customers.");
   }
 }
-
-async function batchPatchDocuments(docRefs, patch) {
-  if (!docRefs.length) return;
-  for (let i = 0; i < docRefs.length; i += 450) {
-    const batch = writeBatch(db);
-    docRefs.slice(i, i + 450).forEach((ref) => batch.update(ref, patch));
-    await batch.commit();
-  }
-}
-
-async function batchMarkDeleted(docRefs, deletePatch) {
-  return batchPatchDocuments(docRefs, deletePatch);
-}
-
-const CUSTOMER_RESTORE_PATCH = {
-  isDeleted: false,
-  deletedAt: null,
-  deletedByUid: "",
-  deletedByName: "",
-  isArchived: false,
-  archivedAt: null,
-};
 
 function mapCustomerDocSnap(customerDoc) {
   const data = customerDoc.data();
@@ -2722,165 +2262,27 @@ export async function listSoftDeletedCustomers() {
  * Customer is archived in `customers`, snapshot stored in `deletedCustomers`, hidden from live lists.
  */
 export async function deleteCustomer(
-  customerId,
-  { actorUid, actorName, actorRole, firestoreDocId } = {}
+  customerId
 ) {
   if (!auth.currentUser) {
     throw new Error("Sign in required to delete customers.");
   }
 
-  if (!normalizeText(customerId) && !normalizeText(firestoreDocId)) {
+  if (!normalizeText(customerId)) {
     throw new Error("Customer id is required.");
   }
 
-  await assertAdminActor(actorRole);
-
-  const { customerRef, customerData, canonicalId } = await resolveCustomerDocForDelete(
-    customerId,
-    firestoreDocId
-  );
-
-  const deletedAt = new Date().toISOString();
-  const deletedByUid = actorUid || auth.currentUser.uid;
-  const deletedByName = normalizeText(actorName) || "Admin";
-  const deletePatch = {
-    isDeleted: true,
-    deletedAt,
-    deletedByUid,
-    deletedByName,
-    isArchived: true,
-    archivedAt: deletedAt,
-  };
-
-  const [applicationSnap, amountSnap, walletSnap, notificationSnap] = await Promise.all([
-    getDocs(query(collection(db, "loanApplications"), where("customerId", "==", canonicalId))),
-    getDocs(query(collection(db, "customerAmounts"), where("customerId", "==", canonicalId))),
-    getDocs(query(collection(db, "walletTransactions"), where("customerId", "==", canonicalId))),
-    getDocs(query(collection(db, "notifications"), where("customerId", "==", canonicalId))),
-  ]);
-
-  const walletRefs = [...walletSnap.docs.map((d) => d.ref)];
-  const loanDisbRef = doc(db, "walletTransactions", `loan-disb-${canonicalId}`);
-  const loanDisbSnap = await getDoc(loanDisbRef);
-  if (loanDisbSnap.exists() && !loanDisbSnap.data()?.isDeleted) {
-    walletRefs.push(loanDisbRef);
-  }
-
-  for (const amountDoc of amountSnap.docs) {
-    const entryId = amountDoc.data()?.entryId || amountDoc.id;
-    if (!entryId) continue;
-    const emiRef = doc(db, "walletTransactions", `emi-${entryId}`);
-    const emiSnap = await getDoc(emiRef);
-    if (emiSnap.exists() && !emiSnap.data()?.isDeleted) {
-      walletRefs.push(emiRef);
-    }
-  }
-
-  await updateDoc(customerRef, deletePatch);
-
-  try {
-    await setDoc(doc(db, DELETED_CUSTOMERS_COLLECTION, canonicalId), {
-      ...customerData,
-      customerId: canonicalId,
-      deletedAt,
-      deletedByUid,
-      deletedByName,
-      originalCollection: "customers",
-    });
-  } catch (archiveError) {
-    console.warn("[loan-web] deletedCustomers archive skipped:", archiveError);
-  }
-
-  await batchMarkDeleted(applicationSnap.docs.map((d) => d.ref), deletePatch);
-  await batchMarkDeleted(amountSnap.docs.map((d) => d.ref), deletePatch);
-  await batchMarkDeleted(notificationSnap.docs.map((d) => d.ref), deletePatch);
-  await batchMarkDeleted(walletRefs, deletePatch);
-
-  try {
-    await createAuditLog({
-      action: "delete_customer",
-      entityType: "customer",
-      entityId: canonicalId,
-      message: `${normalizeText(customerData.customerName) || "Customer"} and linked records were removed from active lists.`,
-      actorName: deletedByName,
-      actorRole: "admin",
-    });
-  } catch (auditError) {
-    console.warn("[loan-web] delete_customer audit log skipped:", auditError);
-  }
-
-  return {
-    customerId: canonicalId,
-    deletedAt,
-    related: {
-      loanApplications: applicationSnap.size,
-      collections: amountSnap.size,
-      walletLedger: walletRefs.length,
-      notifications: notificationSnap.size,
-    },
-  };
+  const canonicalId = normalizeCustomerId(customerId);
+  return executeFinancialMutation({ operation: "customerMutation", action: "delete", customerId: canonicalId });
 }
 
 /** Restores a soft-deleted customer and linked loan/collection/ledger rows. */
-export async function restoreCustomer(customerId, { actorName, actorRole, firestoreDocId } = {}) {
+export async function restoreCustomer(customerId) {
   if (!auth.currentUser) {
     throw new Error("Sign in required to restore customers.");
   }
-  await assertAdminActor(actorRole);
-
-  const { customerRef, customerData, canonicalId } = await resolveCustomerDoc(customerId, firestoreDocId, {
-    allowDeleted: true,
-  });
-  if (!isRecordDeleted(customerData)) {
-    throw new Error("This customer is not deleted.");
-  }
-
-  const [applicationSnap, amountSnap, walletSnap, notificationSnap] = await Promise.all([
-    getDocs(query(collection(db, "loanApplications"), where("customerId", "==", canonicalId))),
-    getDocs(query(collection(db, "customerAmounts"), where("customerId", "==", canonicalId))),
-    getDocs(query(collection(db, "walletTransactions"), where("customerId", "==", canonicalId))),
-    getDocs(query(collection(db, "notifications"), where("customerId", "==", canonicalId))),
-  ]);
-
-  const walletRefs = [...walletSnap.docs.map((d) => d.ref)];
-  const loanDisbRef = doc(db, "walletTransactions", `loan-disb-${canonicalId}`);
-  const loanDisbSnap = await getDoc(loanDisbRef);
-  if (loanDisbSnap.exists()) {
-    walletRefs.push(loanDisbRef);
-  }
-  for (const amountDoc of amountSnap.docs) {
-    const entryId = amountDoc.data()?.entryId || amountDoc.id;
-    if (!entryId) continue;
-    const emiRef = doc(db, "walletTransactions", `emi-${entryId}`);
-    const emiSnap = await getDoc(emiRef);
-    if (emiSnap.exists()) {
-      walletRefs.push(emiRef);
-    }
-  }
-
-  await updateDoc(customerRef, CUSTOMER_RESTORE_PATCH);
-  await batchPatchDocuments(applicationSnap.docs.map((d) => d.ref), CUSTOMER_RESTORE_PATCH);
-  await batchPatchDocuments(amountSnap.docs.map((d) => d.ref), CUSTOMER_RESTORE_PATCH);
-  await batchPatchDocuments(notificationSnap.docs.map((d) => d.ref), CUSTOMER_RESTORE_PATCH);
-  await batchPatchDocuments(walletRefs, CUSTOMER_RESTORE_PATCH);
-
-  try {
-    await deleteDoc(doc(db, DELETED_CUSTOMERS_COLLECTION, canonicalId));
-  } catch {
-    /* archive row may be missing */
-  }
-
-  const restoredByName = normalizeText(actorName) || "Admin";
-  await createAuditLog({
-    action: "restore_customer",
-    entityType: "customer",
-    entityId: canonicalId,
-    message: `${normalizeText(customerData.customerName) || "Customer"} was restored to active lists.`,
-    actorName: restoredByName,
-    actorRole: "admin",
-  });
-
-  return { customerId: canonicalId, customerName: customerData.customerName || "" };
+  const canonicalId = normalizeCustomerId(customerId);
+  return executeFinancialMutation({ operation: "customerMutation", action: "restore", customerId: canonicalId });
 }
 
 /** Restores every soft-deleted customer in Firestore. */
@@ -2899,116 +2301,28 @@ export async function restoreAllDeletedCustomers({ actorName, actorRole } = {}) 
 }
 
 export async function setCustomerArchived(customerId, isArchived) {
-  const customerRef = doc(db, "customers", customerId);
-  const customerSnap = await getDoc(customerRef);
-
-  if (!customerSnap.exists()) {
-    throw new Error("Customer not found");
-  }
-
-  const archivedAt = isArchived ? new Date().toISOString() : null;
-  await updateDoc(customerRef, {
-    isArchived: Boolean(isArchived),
-    archivedAt,
-  });
-
-  const applicationQuery = query(collection(db, "loanApplications"), where("customerId", "==", customerId));
-  const applicationSnap = await getDocs(applicationQuery);
-
-  await Promise.all(
-    applicationSnap.docs.map((applicationDoc) =>
-      updateDoc(doc(db, "loanApplications", applicationDoc.id), {
-        isArchived: Boolean(isArchived),
-        archivedAt,
-      })
-    )
-  );
-
-  return {
-    customerId,
-    isArchived: Boolean(isArchived),
-    archivedAt,
-  };
+  return executeFinancialMutation({ operation: "customerMutation", action: "archive", customerId, isArchived: Boolean(isArchived) });
 }
 
 export async function closeCustomerLoan(customerId) {
-  const customerRef = doc(db, "customers", customerId);
-  const customerSnap = await getDoc(customerRef);
-
-  if (!customerSnap.exists()) {
-    throw new Error("Customer not found");
-  }
-
-  const closedAt = new Date().toISOString();
-  await updateDoc(customerRef, {
-    loanStatus: "closed",
-    closedAt,
-  });
-
-  const applicationQuery = query(collection(db, "loanApplications"), where("customerId", "==", customerId));
-  const applicationSnap = await getDocs(applicationQuery);
-  const currentLoanId = normalizeText(customerSnap.data().applicationId);
-  const loansToClose = applicationSnap.docs.filter((applicationDoc) => {
-    if (!currentLoanId) return true;
-    return (applicationDoc.data().applicationId || applicationDoc.id) === currentLoanId;
-  });
-
-  await Promise.all(
-    (loansToClose.length ? loansToClose : applicationSnap.docs).map((applicationDoc) =>
-      updateDoc(doc(db, "loanApplications", applicationDoc.id), {
-        loanStatus: "closed",
-        closedAt,
-      })
-    )
-  );
-
-  return {
-    customerId,
-    loanStatus: "closed",
-    closedAt,
-  };
+  return executeFinancialMutation({ operation: "customerMutation", action: "close", customerId });
 }
 
 export async function rescheduleCustomerLoan(customerId, { dueDate, collectionFrequency, rescheduleReason }) {
-  const customerRef = doc(db, "customers", customerId);
-  const customerSnap = await getDoc(customerRef);
-
-  if (!customerSnap.exists()) {
-    throw new Error("Customer not found");
-  }
-
-  const rescheduledAt = new Date().toISOString();
-  const payload = {
-    dueDate: normalizeText(dueDate),
-    collectionFrequency: normalizeText(collectionFrequency) || "Weekly",
-    loanStatus: "rescheduled",
-    rescheduledAt,
-    rescheduleReason: normalizeText(rescheduleReason),
-    closedAt: null,
-  };
-
-  await updateDoc(customerRef, payload);
-
-  const applicationQuery = query(collection(db, "loanApplications"), where("customerId", "==", customerId));
-  const applicationSnap = await getDocs(applicationQuery);
-
-  await Promise.all(
-    applicationSnap.docs.map((applicationDoc) =>
-      updateDoc(doc(db, "loanApplications", applicationDoc.id), payload)
-    )
-  );
-
-  return {
+  return executeFinancialMutation({
+    operation: "customerMutation",
+    action: "reschedule",
     customerId,
-    ...payload,
-  };
+    dueDate,
+    collectionFrequency,
+    rescheduleReason,
+  });
 }
 
 export async function listLoanApplications() {
-  const applicationsQuery = query(collection(db, "loanApplications"));
-  const snapshot = await getDocs(applicationsQuery);
+  const docs = await loadScopedDocuments("loanApplications");
 
-  return snapshot.docs
+  return docs
     .map((applicationDoc) => ({
       id: applicationDoc.id,
       ...applicationDoc.data(),
@@ -3021,119 +2335,30 @@ export async function listLoanApplications() {
 }
 
 export async function approveLoanApplication(applicationId) {
-  const applicationRef = doc(db, "loanApplications", applicationId);
-  const applicationSnap = await getDoc(applicationRef);
+  const approved = await executeFinancialMutation({ operation: "approveLoan", applicationId });
 
-  if (!applicationSnap.exists()) {
-    throw new Error("Application not found");
+  if (!approved.idempotent) {
+    await createNotification({
+      type: "approval_notification",
+      title: "Loan approved",
+      message: `Loan ${applicationId} was approved.`,
+      audienceRole: "admin",
+      customerId: "",
+      customerName: "",
+      relatedId: applicationId,
+    });
   }
 
-  const application = applicationSnap.data();
-  const approvedAt = new Date().toISOString();
-
-  const principal = Math.round(Number(application.loanAmount || 0));
-  if (principal > 0) {
-    const { balance, walletRows } = await fetchLedgerWalletBalanceAndRows();
-    const cid = application.customerId;
-    if (!ledgerHasLoanDisbursementForCustomer(walletRows, cid) && balance < principal) {
-      throw new Error(
-        `Insufficient wallet balance. Available ${formatInr(balance)}; approved principal is ${formatInr(principal)}. Add investor capital before approving this loan.`
-      );
-    }
-  }
-
-  await updateDoc(applicationRef, {
-    approvalStatus: "approved",
-    loanApprovedAt: approvedAt,
-  });
-
-  await updateDoc(doc(db, "customers", application.customerId), {
-    approvalStatus: "approved",
-    loanApprovedAt: approvedAt,
-  });
-
-  await createNotification({
-    type: "approval_notification",
-    title: "Loan approved",
-    message: `${application.customerName || "Customer"} loan application was approved.`,
-    audienceRole: "admin",
-    customerId: application.customerId,
-    customerName: application.customerName,
-    relatedId: applicationId,
-  });
-  await createAuditLog({
-    action: "approve_loan",
-    entityType: "loan",
-    entityId: applicationId,
-    message: `${application.customerName || "Customer"} loan application was approved.`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
-
-  if (principal > 0) {
-    const { walletRows } = await fetchLedgerWalletBalanceAndRows();
-    const cid = application.customerId;
-    if (!ledgerHasLoanDisbursementForCustomer(walletRows, cid)) {
-      await recordLoanDisbursementLedgerEntry({
-        customerId: cid,
-        customerName: application.customerName,
-        principalAmount: principal,
-        disbursementDateIso: application.disbursementDate || approvedAt,
-      });
-    }
-  }
-
-  return {
-    applicationId,
-    approvedAt,
-  };
+  return { applicationId, approvedAt: approved.approvedAt, walletBalance: approved.balance };
 }
 
-function buildLoanPayloadFromCustomer(customer, request, applicationId) {
-  const today = new Date().toISOString().slice(0, 10);
-  return {
-    customerId: customer.customerId,
-    applicationId,
-    customerName: customer.customerName,
-    mobileNumber: customer.mobileNumber,
-    alternateNumber: customer.alternateNumber,
-    identityType: customer.identityType,
-    identityNumber: customer.identityNumber,
-    address: customer.address,
-    country: customer.country,
-    selectedDay: customer.selectedDay,
-    parentCenterLabel: customer.parentCenterLabel,
-    subCenterLabel: customer.subCenterLabel,
-    loanAmount: Number(request.loanAmount || 0),
-    loanWeeks: Number(request.loanWeeks || 0),
-    loanPresetId: customer.loanPresetId,
-    loanPresetLabel: customer.loanPresetLabel,
-    loanPresetLoanAmount: customer.loanPresetLoanAmount,
-    loanPresetLoanWeeks: customer.loanPresetLoanWeeks,
-    loanPresetEmiAmount: customer.loanPresetEmiAmount,
-    loanPresetInterestAmount: customer.loanPresetInterestAmount,
-    loanPresetTotalPayable: customer.loanPresetTotalPayable,
-    disbursementDate: today,
-    collectionFrequency: normalizeCollectionFrequency(request.collectionFrequency),
-    nomineeName: customer.nomineeName,
-    nomineeContact: customer.nomineeContact,
-    additionalContact: customer.additionalContact,
-    idDocumentName: customer.idDocumentName,
-    addressProofName: customer.addressProofName,
-    loanAgreementName: customer.loanAgreementName,
-    supportingDocumentNames: customer.supportingDocumentNames,
-    coApplicantName: customer.coApplicantName,
-    coApplicantContact: customer.coApplicantContact,
-    coApplicantRelation: customer.coApplicantRelation,
-    coApplicantAddress: customer.coApplicantAddress,
-    coApplicantIdentityType: customer.coApplicantIdentityType,
-    coApplicantIdentityNumber: customer.coApplicantIdentityNumber,
-    coApplicantIdProofName: customer.coApplicantIdProofName,
-    coApplicantPhotoName: customer.coApplicantPhotoName,
-    customerPhotoName: customer.customerPhotoName,
-    customerPhotoDataUrl: customer.customerPhotoDataUrl,
-    coApplicantPhotoDataUrl: customer.coApplicantPhotoDataUrl,
-  };
+export async function rejectLoanApplication(applicationId, { rejectionNote = "" } = {}) {
+  const result = await executeFinancialMutation({
+    operation: "rejectLoanApplication",
+    applicationId: normalizeText(applicationId),
+    rejectionNote: normalizeText(rejectionNote),
+  });
+  return result;
 }
 
 export async function createLoanRequest({
@@ -3171,9 +2396,8 @@ export async function createLoanRequest({
     throw new Error("This customer already has a loan.");
   }
 
-  const pendingQuery = query(collection(db, "loanRequests"), where("customerId", "==", normalizedCustomerId));
-  const pendingSnap = await getDocs(pendingQuery);
-  const hasPending = pendingSnap.docs.some((item) => String(item.data().status || "").toLowerCase() === "pending");
+  const pendingDocs = await loadScopedDocuments("loanRequests", [where("customerId", "==", normalizedCustomerId)]);
+  const hasPending = pendingDocs.some((item) => String(item.data().status || "").toLowerCase() === "pending");
   if (hasPending) {
     throw new Error("A pending loan request already exists for this customer.");
   }
@@ -3183,10 +2407,12 @@ export async function createLoanRequest({
   const submittedAt = now.toISOString();
   const frequency = normalizeCollectionFrequency(collectionFrequency);
 
-  await setDoc(doc(db, "loanRequests", requestId), {
+  const requestRecord = {
     requestId,
     customerId: normalizedCustomerId,
     customerName: normalizeText(customer.customerName),
+    ...(normalizeText(customer.centerId) ? { centerId: normalizeText(customer.centerId) } : {}),
+    ...(normalizeText(customer.subCenterId) ? { subCenterId: normalizeText(customer.subCenterId) } : {}),
     loanAmount: principal,
     loanWeeks: tenure,
     collectionFrequency: frequency,
@@ -3201,49 +2427,27 @@ export async function createLoanRequest({
     rejectionNote: "",
     loanId: "",
     applicationId: "",
-    createdAt: serverTimestamp(),
-  });
+    createdAt: undefined,
+  };
+  delete requestRecord.createdAt;
 
-  const customerLabel = normalizeText(customer.customerName) || "Customer";
-  const employeeLabel = normalizeText(employeeName) || "employee";
-
-  await createNotification({
-    type: "approval_notification",
-    title: "New loan request",
-    message: `${customerLabel} loan request of ₹${principal.toLocaleString("en-IN")} submitted by ${employeeLabel}.`,
-    audienceRole: "admin",
-    customerId: normalizedCustomerId,
-    customerName: customer.customerName,
-    relatedId: requestId,
-  });
-
-  if (requestedByUid) {
-    await createNotification({
-      type: "approval_notification",
-      title: "Loan request sent",
-      message: `Your loan request for ${customerLabel} (₹${principal.toLocaleString("en-IN")}) was sent for admin approval.`,
-      audienceRole: "employee",
-      customerId: normalizedCustomerId,
-      customerName: customer.customerName,
-      relatedId: requestId,
-    });
-  }
-
-  await createAuditLog({
-    action: "create_loan_request",
-    entityType: "loan_request",
-    entityId: requestId,
-    message: `${normalizeText(customer.customerName) || "Customer"} loan request was submitted.`,
-    actorName: normalizeText(employeeName) || "Employee",
-    actorRole: "employee",
+  await executeFinancialMutation({
+    operation: "loanRequestMutation",
+    action: "create",
+    requestId,
+    record: requestRecord,
   });
 
   return { requestId, submittedAt };
 }
 
 export async function listLoanRequests() {
-  const snapshot = await getDocs(collection(db, "loanRequests"));
-  return snapshot.docs
+  const profileSnap = await getDoc(doc(db, USERS_COLLECTION, auth.currentUser?.uid || ""));
+  const isAdmin = String(profileSnap.data()?.role || "").toLowerCase() === "admin";
+  const docs = isAdmin
+    ? await loadScopedDocuments("loanRequests")
+    : await loadScopedDocuments("loanRequests", [where("requestedByUid", "==", auth.currentUser?.uid)]);
+  return docs
     .map((requestDoc) => ({
       id: requestDoc.id,
       ...requestDoc.data(),
@@ -3252,118 +2456,20 @@ export async function listLoanRequests() {
 }
 
 export async function approveLoanRequest(requestId) {
-  const requestRef = doc(db, "loanRequests", requestId);
-  const requestSnap = await getDoc(requestRef);
-  if (!requestSnap.exists()) {
-    throw new Error("Loan request not found.");
-  }
-
-  const request = requestSnap.data();
-  if (String(request.status || "").toLowerCase() !== "pending") {
-    throw new Error("Only pending loan requests can be approved.");
-  }
-
-  const customerRef = doc(db, "customers", request.customerId);
-  const customerSnap = await getDoc(customerRef);
-  if (!customerSnap.exists()) {
-    throw new Error("Customer not found.");
-  }
-  const customer = { ...customerSnap.data(), customerId: request.customerId };
-
-  const loanId = await getNextLoanId();
-  const approvedAt = new Date().toISOString();
-
-  await upsertLoanApplication(buildLoanPayloadFromCustomer(customer, request, loanId));
-  await approveLoanApplication(loanId);
-
-  const historyEntry = {
-    applicationId: loanId,
-    loanAmount: Number(request.loanAmount || 0),
-    loanWeeks: Number(request.loanWeeks || 0),
-    collectionFrequency: request.collectionFrequency,
-    remarks: request.remarks || "",
-    employeeId: request.employeeId || "",
-    employeeName: request.employeeName || "",
-    requestedAt: request.submittedAt || approvedAt,
-    approvedAt,
-    source: "employee_request",
+  return executeFinancialMutation({
+    operation: "loanRequestMutation",
+    action: "approve",
     requestId,
-  };
-
-  await updateDoc(customerRef, {
-    loanHistory: arrayUnion(historyEntry),
   });
-
-  await updateDoc(requestRef, {
-    status: "approved",
-    approvedAt,
-    loanId,
-    applicationId: loanId,
-  });
-
-  await createNotification({
-    type: "approval_notification",
-    title: "Loan request approved",
-    message: `${request.customerName || "Customer"} loan request was approved. Loan ID: ${loanId}.`,
-    audienceRole: "employee",
-    customerId: request.customerId,
-    customerName: request.customerName,
-    relatedId: requestId,
-  });
-
-  await createAuditLog({
-    action: "approve_loan_request",
-    entityType: "loan_request",
-    entityId: requestId,
-    message: `${request.customerName || "Customer"} loan request was approved (${loanId}).`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
-
-  return { requestId, loanId, applicationId: loanId, approvedAt };
 }
 
 export async function rejectLoanRequest(requestId, { rejectionNote = "" } = {}) {
-  const requestRef = doc(db, "loanRequests", requestId);
-  const requestSnap = await getDoc(requestRef);
-  if (!requestSnap.exists()) {
-    throw new Error("Loan request not found.");
-  }
-
-  const request = requestSnap.data();
-  if (String(request.status || "").toLowerCase() !== "pending") {
-    throw new Error("Only pending loan requests can be rejected.");
-  }
-
-  const rejectedAt = new Date().toISOString();
-  const note = normalizeText(rejectionNote);
-
-  await updateDoc(requestRef, {
-    status: "rejected",
-    rejectedAt,
-    ...(note ? { rejectionNote: note } : {}),
+  return executeFinancialMutation({
+    operation: "loanRequestMutation",
+    action: "reject",
+    requestId,
+    rejectionNote: normalizeText(rejectionNote),
   });
-
-  await createNotification({
-    type: "approval_notification",
-    title: "Loan request rejected",
-    message: `${request.customerName || "Customer"} loan request was rejected.`,
-    audienceRole: "employee",
-    customerId: request.customerId,
-    customerName: request.customerName,
-    relatedId: requestId,
-  });
-
-  await createAuditLog({
-    action: "reject_loan_request",
-    entityType: "loan_request",
-    entityId: requestId,
-    message: `${request.customerName || "Customer"} loan request was rejected.`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
-
-  return { requestId, rejectedAt };
 }
 
 function buildDemoLoanApplicationPayload({
@@ -3671,7 +2777,7 @@ export function ensureDummySubcentersInLocalStorage() {
     return { added: [], labels: [] };
   }
 
-  let extra = [];
+  let extra;
   try {
     const stored = window.localStorage.getItem("loanCenters");
     extra = stored ? JSON.parse(stored) : [];
@@ -3799,21 +2905,13 @@ async function resolvePaymentLoanId(customerId, applicationId = "") {
   return snap.exists() ? normalizeText(snap.data().applicationId) : "";
 }
 
-function loanDocsMatchingPayment(applicationDocs, applicationId) {
-  if (!applicationId) return applicationDocs;
-  const matched = applicationDocs.filter(
-    (applicationDoc) => (applicationDoc.data().applicationId || applicationDoc.id) === applicationId
-  );
-  return matched.length ? matched : applicationDocs;
-}
-
 export async function createCustomerAmountEntry({
   customerId,
   customerName,
   amount,
   note,
-  createdBy,
-  collectorName,
+  createdBy: _createdBy,
+  collectorName: _collectorName,
   paymentMethod,
   collectionStatus,
   collectionDate,
@@ -3823,25 +2921,11 @@ export async function createCustomerAmountEntry({
     .toString(36)
     .slice(2, 8)
     .toUpperCase()}`;
-  const now = new Date();
   const loanId = await resolvePaymentLoanId(customerId, applicationId);
-
-  await setDoc(doc(db, "customerAmounts", entryId), {
-    entryId,
-    customerId,
-    applicationId: loanId,
-    customerName,
-    amount,
-    note,
-    createdBy,
-    collectorName: normalizeText(collectorName),
-    paymentMethod: normalizeText(paymentMethod) || "Cash",
-    collectionStatus: normalizeText(collectionStatus) || "Collected",
-    collectionDate: normalizeText(collectionDate) || now.toISOString().slice(0, 10),
-    approvalStatus: "pending",
-    approvedAt: null,
-    createdAt: serverTimestamp(),
-    submittedAt: now.toISOString(),
+  const submitted = await executeFinancialMutation({
+    operation: "submitCollection", entryId, customerId, applicationId: loanId, amount,
+    note, paymentMethod: normalizeText(paymentMethod) || "Cash",
+    collectionStatus: normalizeText(collectionStatus) || "Collected", collectionDate: normalizeText(collectionDate),
   });
 
   if ((normalizeText(collectionStatus) || "Collected") !== "Skipped") {
@@ -3856,18 +2940,8 @@ export async function createCustomerAmountEntry({
     });
   }
 
-  await createAuditLog({
-    action: "create_collection_entry",
-    entityType: "collection",
-    entityId: entryId,
-    message: `${normalizeText(customerName) || "Customer"} collection entry was recorded.`,
-    actorName: normalizeText(collectorName) || "Employee",
-    actorRole: "employee",
-  });
-
   return {
-    entryId,
-    submittedAt: now.toISOString(),
+    entryId: submitted.entryId,
   };
 }
 
@@ -3876,15 +2950,15 @@ export async function createCustomerAmountEntry({
  */
 export async function recordApprovedCollectionEntry({
   customerId,
-  customerName,
+  customerName: _customerName,
   amount,
   note = "",
-  createdByUid = "",
-  collectorName = "Admin",
+  createdByUid: _createdByUid = "",
+  collectorName: _collectorName = "Admin",
   paymentMethod = "Cash",
   collectionStatus = "Collected",
   collectionDate,
-  entrySource = "admin_collection_report",
+  entrySource: _entrySource = "admin_collection_report",
   applicationId = "",
 }) {
   const principal = Math.round(Number(amount || 0));
@@ -3902,99 +2976,28 @@ export async function recordApprovedCollectionEntry({
     .slice(2, 8)
     .toUpperCase()}`;
   const now = new Date();
-  const approvedAt = now.toISOString();
   const collectionDay = normalizeText(collectionDate) || now.toISOString().slice(0, 10);
-  const actorName = normalizeText(collectorName) || "Admin";
-  const displayName = normalizeText(customerName) || "Customer";
   const status = normalizeText(collectionStatus) || "Collected";
   const loanId = await resolvePaymentLoanId(normalizedCustomerId, applicationId);
 
-  await setDoc(doc(db, "customerAmounts", entryId), {
+  const result = await executeFinancialMutation({
+    operation: "recordApprovedCollection",
     entryId,
     customerId: normalizedCustomerId,
     applicationId: loanId,
-    customerName: displayName,
     amount: principal,
     note: normalizeText(note),
-    createdBy: normalizeText(createdByUid) || "admin",
-    collectorName: actorName,
     paymentMethod: normalizeText(paymentMethod) || "Cash",
     collectionStatus: status,
     collectionDate: collectionDay,
-    approvalStatus: "approved",
-    approvedAt,
-    entrySource: normalizeText(entrySource),
-    createdAt: serverTimestamp(),
-    submittedAt: approvedAt,
   });
-
-  const customerRef = doc(db, "customers", normalizedCustomerId);
-  const applicationQuery = query(collection(db, "loanApplications"), where("customerId", "==", normalizedCustomerId));
-  const applicationSnap = await getDocs(applicationQuery);
-
-  await updateDoc(customerRef, {
-    approvalStatus: "approved",
-    amountStatus: "approved",
-    latestAmountEntryId: entryId,
-    latestAmount: principal,
-    latestAmountApprovedAt: approvedAt,
-  });
-
-  await Promise.all(
-    loanDocsMatchingPayment(applicationSnap.docs, loanId).map((applicationDoc) =>
-      updateDoc(doc(db, "loanApplications", applicationDoc.id), {
-        approvalStatus: "approved",
-        amountStatus: "approved",
-        latestAmountEntryId: entryId,
-        latestAmount: principal,
-        latestAmountApprovedAt: approvedAt,
-      })
-    )
-  );
-
-  await createNotification({
-    type: "approval_notification",
-    title: "Collection recorded",
-    message: `${displayName} payment of ₹${principal.toLocaleString("en-IN")} was recorded by ${actorName}.`,
-    audienceRole: "employee",
-    customerId: normalizedCustomerId,
-    customerName: displayName,
-    relatedId: entryId,
-  });
-
-  await createAuditLog({
-    action: "record_approved_collection_entry",
-    entityType: "collection",
-    entityId: entryId,
-    message: `${displayName} collection of ₹${principal.toLocaleString("en-IN")} was recorded by ${actorName}.`,
-    actorName,
-    actorRole: "admin",
-  });
-
-  await recordEmiCollectionLedgerEntry(
-    {
-      entryId,
-      customerId: normalizedCustomerId,
-      customerName: displayName,
-      amount: principal,
-      collectionDate: collectionDay,
-      collectorName: actorName,
-      paymentMethod: normalizeText(paymentMethod) || "Cash",
-      collectionStatus: status,
-    },
-    approvedAt
-  ).catch((ledgerErr) => {
-    console.error("wallet ledger emi:", ledgerErr);
-  });
-
-  return { entryId, approvedAt, submittedAt: approvedAt };
+  return { entryId: result.entryId, approvedAt: result.approvedAt, submittedAt: result.approvedAt };
 }
 
 export async function listCustomerAmountEntries(customerId) {
-  const amountQuery = query(collection(db, "customerAmounts"), where("customerId", "==", customerId));
-  const snapshot = await getDocs(amountQuery);
+  const docs = await loadScopedDocuments("customerAmounts", [where("customerId", "==", customerId)]);
 
-  return snapshot.docs
+  return docs
     .map((amountDoc) => ({
       id: amountDoc.id,
       ...amountDoc.data(),
@@ -4008,9 +3011,9 @@ export async function listCustomerAmountEntries(customerId) {
 }
 
 export async function listAllCustomerAmountEntries() {
-  const snapshot = await getDocs(collection(db, "customerAmounts"));
+  const docs = await loadScopedDocuments("customerAmounts");
 
-  return snapshot.docs
+  return docs
     .map((amountDoc) => ({
       id: amountDoc.id,
       ...amountDoc.data(),
@@ -4024,85 +3027,11 @@ export async function listAllCustomerAmountEntries() {
 }
 
 export async function approveCustomerAmountEntry(entryId) {
-  const entryRef = doc(db, "customerAmounts", entryId);
-  const entrySnap = await getDoc(entryRef);
-
-  if (!entrySnap.exists()) {
-    throw new Error("Amount entry not found");
-  }
-
-  const entry = entrySnap.data();
-  const approvedAt = new Date().toISOString();
-
-  await updateDoc(entryRef, {
-    approvalStatus: "approved",
-    approvedAt,
-  });
-
-  const customerRef = doc(db, "customers", entry.customerId);
-  const applicationQuery = query(collection(db, "loanApplications"), where("customerId", "==", entry.customerId));
-  const applicationSnap = await getDocs(applicationQuery);
-  const loanId = entry.applicationId || (await resolvePaymentLoanId(entry.customerId));
-  if (!entry.applicationId && loanId) {
-    await updateDoc(entryRef, { applicationId: loanId });
-  }
-
-  await updateDoc(customerRef, {
-    approvalStatus: "approved",
-    amountStatus: "approved",
-    latestAmountEntryId: entryId,
-    latestAmount: entry.amount,
-    latestAmountApprovedAt: approvedAt,
-  });
-
-  await Promise.all(
-    loanDocsMatchingPayment(applicationSnap.docs, loanId).map((applicationDoc) =>
-      updateDoc(doc(db, "loanApplications", applicationDoc.id), {
-        approvalStatus: "approved",
-        amountStatus: "approved",
-        latestAmountEntryId: entryId,
-        latestAmount: entry.amount,
-        latestAmountApprovedAt: approvedAt,
-      })
-    )
-  );
-
-  await createNotification({
-    type: "approval_notification",
-    title: "Collection approved",
-    message: `${entry.customerName || "Customer"} collection entry was approved.`,
-    audienceRole: "admin",
-    customerId: entry.customerId,
-    customerName: entry.customerName,
-    relatedId: entryId,
-  });
-
-  await createNotification({
-    type: "approval_notification",
-    title: "Collection approved",
-    message: `${entry.customerName || "Customer"} collection of ₹${Number(entry.amount || 0).toLocaleString("en-IN")} was approved by admin.`,
-    audienceRole: "employee",
-    customerId: entry.customerId,
-    customerName: entry.customerName,
-    relatedId: entryId,
-  });
-
-  await createAuditLog({
-    action: "approve_collection_entry",
-    entityType: "collection",
-    entityId: entryId,
-    message: `${entry.customerName || "Customer"} collection entry was approved.`,
-    actorName: "Admin",
-    actorRole: "admin",
-  });
-
-  await recordEmiCollectionLedgerEntry(entry, approvedAt).catch((ledgerErr) => {
-    console.error("wallet ledger emi:", ledgerErr);
-  });
-
+  const result = await executeFinancialMutation({ operation: "approveCollection", entryId });
   return {
     entryId,
-    approvedAt,
+    approvedAt: result.approvedAt,
+    walletBalance: result.balance,
   };
 }
 
@@ -4115,14 +3044,14 @@ export async function rejectCustomerAmountEntry(entryId, { rejectionNote = "" } 
   }
 
   const entry = entrySnap.data();
-  const rejectedAt = new Date().toISOString();
   const note = normalizeText(rejectionNote);
 
-  await updateDoc(entryRef, {
-    approvalStatus: "rejected",
-    rejectedAt,
-    ...(note ? { rejectionNote: note } : {}),
+  const result = await executeFinancialMutation({
+    operation: "rejectCustomerAmountEntry",
+    entryId,
+    rejectionNote: note,
   });
+  const rejectedAt = result.rejectedAt;
 
   await createNotification({
     type: "reject_notification",
@@ -4142,15 +3071,6 @@ export async function rejectCustomerAmountEntry(entryId, { rejectionNote = "" } 
     customerId: entry.customerId,
     customerName: entry.customerName,
     relatedId: entryId,
-  });
-
-  await createAuditLog({
-    action: "reject_collection_entry",
-    entityType: "collection",
-    entityId: entryId,
-    message: `${entry.customerName || "Customer"} collection entry was rejected.`,
-    actorName: "Admin",
-    actorRole: "admin",
   });
 
   return {
@@ -4319,9 +3239,13 @@ export async function bulkRejectCustomerAmountEntries(
 }
 
 export async function listNotifications() {
-  const snapshot = await getDocs(collection(db, "notifications"));
+  const profileSnap = await getDoc(doc(db, USERS_COLLECTION, auth.currentUser?.uid || ""));
+  const isAdmin = String(profileSnap.data()?.role || "").toLowerCase() === "admin";
+  const docs = isAdmin
+    ? await loadScopedDocuments("notifications")
+    : await loadScopedDocuments("notifications", [where("audienceUid", "==", auth.currentUser?.uid)], { centerScoped: true });
 
-  return snapshot.docs
+  return docs
     .map((notificationDoc) => ({
       id: notificationDoc.id,
       ...notificationDoc.data(),
@@ -4334,61 +3258,38 @@ export async function listNotifications() {
 }
 
 export async function markNotificationRead(notificationId) {
-  const notificationRef = doc(db, "notifications", notificationId);
-  await updateDoc(notificationRef, { status: "read" });
+  await executeFinancialMutation({ operation: "notificationMutation", action: "read", notificationId });
 }
 
 export async function markAllNotificationsRead() {
-  const snapshot = await getDocs(collection(db, "notifications"));
-  await Promise.all(
-    snapshot.docs.map((notificationDoc) =>
-      updateDoc(doc(db, "notifications", notificationDoc.id), {
-        status: "read",
-      })
-    )
-  );
+  await executeFinancialMutation({ operation: "notificationMutation", action: "readAll" });
 }
 
 export async function createWalletTransaction({
-  type,
+  type: _type,
   amount,
   description,
-  createdBy,
+  createdBy: _createdBy,
   adjustmentType = "",
 }) {
   const transactionId = makeWalletTransactionId();
   const now = new Date();
-
-  await setDoc(doc(db, "walletTransactions", transactionId), {
-    transactionId,
-    type: normalizeText(type) || "manual_entry",
-    amount: Number(amount || 0),
+  const numericAmount = Math.round(Math.abs(Number(amount || 0)));
+  if (numericAmount <= 0) throw new Error("Wallet adjustment amount must be greater than zero.");
+  const result = await executeFinancialMutation({
+    operation: "manualAdjustment",
+    idempotencyKey: transactionId,
+    amount: numericAmount,
+    adjustmentType: normalizeText(adjustmentType).toLowerCase() === "debit" ? "debit" : "credit",
     description: normalizeText(description),
-    createdBy: normalizeText(createdBy),
-    adjustmentType: normalizeText(adjustmentType),
-    createdAt: serverTimestamp(),
-    submittedAt: now.toISOString(),
   });
-
-  await createAuditLog({
-    action: "wallet_transaction",
-    entityType: "wallet",
-    entityId: transactionId,
-    message: `Wallet transaction of ₹${Number(amount || 0).toLocaleString("en-IN")} was recorded.`,
-    actorName: normalizeText(createdBy) || "Admin",
-    actorRole: "admin",
-  });
-
-  return {
-    transactionId,
-    submittedAt: now.toISOString(),
-  };
+  return { transactionId: result.ledgerId, submittedAt: now.toISOString(), walletBalance: result.balance };
 }
 
 export async function listWalletTransactions() {
-  const snapshot = await getDocs(collection(db, "walletTransactions"));
+  const docs = await loadScopedDocuments("walletTransactions");
 
-  return snapshot.docs
+  return docs
     .map((transactionDoc) => ({
       id: transactionDoc.id,
       ...transactionDoc.data(),

@@ -9,11 +9,11 @@ export const LOCAL_EMULATOR_PROJECT_ID = "demo-ruthra-local";
 
 export const LOCAL_EMULATOR_PORTS = {
   host: "127.0.0.1",
-  auth: 9099,
-  firestore: 8080,
-  storage: 9199,
-  functions: 5001,
-  ui: 4000,
+  auth: 9100,
+  firestore: 8081,
+  storage: 9200,
+  functions: 5002,
+  ui: 4001,
 };
 
 export function isUsingFirebaseEmulators() {
@@ -58,10 +58,10 @@ export function isProductionFirebaseProject() {
 
 /** Auto-create demo admin/employee only on local emulators (never on live production). */
 export function canRunDemoBootstrap() {
-  if (isUsingFirebaseEmulators()) {
-    return true;
-  }
-  return import.meta.env.VITE_ALLOW_DEMO_SEED === "true";
+  // Demo accounts are test fixtures, never a production feature flag.  The
+  // emulator check is intentionally the only gate so a misconfigured build
+  // cannot opt into seeding the live project via an environment variable.
+  return isUsingFirebaseEmulators();
 }
 
 /** Seed / reset finance data — emulators only so localhost cannot wipe deployed data. */

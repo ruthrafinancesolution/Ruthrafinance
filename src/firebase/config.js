@@ -9,6 +9,7 @@ import {
 } from "firebase/auth";
 import { connectFirestoreEmulator, getFirestore } from "firebase/firestore";
 import { connectStorageEmulator, getStorage } from "firebase/storage";
+import { connectFunctionsEmulator, getFunctions } from "firebase/functions";
 import { getAnalytics } from "firebase/analytics";
 import { assertLocalEmulatorsReady } from "./emulatorHealth";
 import {
@@ -78,6 +79,7 @@ function createFirebaseAuth() {
 export const auth = createFirebaseAuth();
 export const db = getFirestore(app);
 export const storage = getStorage(app);
+export const functions = getFunctions(app, "asia-south1");
 
 let emulatorsConnected = false;
 
@@ -90,6 +92,7 @@ function connectFirebaseEmulators() {
   connectAuthEmulator(auth, `http://${endpoints.host}:${endpoints.authPort}`, { disableWarnings: true });
   connectFirestoreEmulator(db, endpoints.host, endpoints.firestorePort);
   connectStorageEmulator(storage, endpoints.host, endpoints.storagePort);
+  connectFunctionsEmulator(functions, endpoints.host, endpoints.functionsPort);
   emulatorsConnected = true;
 
   console.info(

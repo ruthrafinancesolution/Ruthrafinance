@@ -21,7 +21,6 @@ import {
   enrichCustomerForCollection,
   prepareCustomersForCollectionReport,
 } from "../../utils/collectionCustomerUtils";
-import { entriesForLoan } from "../../utils/loanCompletion.js";
 import { NO_SUB_CENTER_LABEL, resolveCustomerCenterDisplay } from "../../utils/centerDisplay";
 import {
   collectionReportCellBgClass,
@@ -160,7 +159,7 @@ function downloadReportRowsCsv(rows, paidState, stamp = reportDateStamp()) {
         if (column.key === "entry") {
           const entryKey =
             row.installmentNumber != null
-              ? makePaidEntryKey(row.customerId, row.installmentNumber, row.applicationId)
+              ? makePaidEntryKey(row.customerId, row.installmentNumber)
               : "";
           return escape(entryKey ? paidState.drafts[entryKey] ?? "" : "");
         }
@@ -293,8 +292,8 @@ export default function CollectionReportPanel() {
   }, []);
 
   const collectionEligibleCustomers = useMemo(
-    () => prepareCustomersForCollectionReport(customers, loanApplications, entries),
-    [customers, entries, loanApplications]
+    () => prepareCustomersForCollectionReport(customers, loanApplications),
+    [customers, loanApplications]
   );
 
   const allCenters = useMemo(() => loadLoanCenters(), [centersRevision]);
@@ -344,18 +343,6 @@ export default function CollectionReportPanel() {
     });
     return map;
   }, [entries]);
-
-  const loansByCustomerId = useMemo(() => {
-    const map = new Map();
-    loanApplications.forEach((loan) => {
-      const customerId = String(loan?.customerId || "");
-      if (!customerId) return;
-      const loans = map.get(customerId) || [];
-      loans.push(loan);
-      map.set(customerId, loans);
-    });
-    return map;
-  }, [loanApplications]);
 
   const scopedCustomers = useMemo(() => {
     if (isEmployeeUser && loggedInEmployee) {
@@ -422,14 +409,7 @@ export default function CollectionReportPanel() {
       })
       .flatMap((customer) => {
         const allCustomerEntries = entriesByCustomerId.get(customer.customerId) || [];
-        const customerLoans = loansByCustomerId.get(String(customer.customerId || "")) || [];
-        const currentLoan = customer;
-        const currentLoanEntries = entriesForLoan(
-          currentLoan,
-          customerLoans.length ? customerLoans : [currentLoan],
-          allCustomerEntries
-        );
-        const latestPaid = currentLoanEntries
+        const latestPaid = allCustomerEntries
           .filter((entry) => String(entry.approvalStatus || "").toLowerCase() === "approved")
           .sort((a, b) => String(b.collectionDate || "").localeCompare(String(a.collectionDate || "")))[0];
         const rowEmployee =
@@ -437,7 +417,7 @@ export default function CollectionReportPanel() {
         const { dayCenter, subCenter } = resolveCustomerCenterDisplay(customer, allCenters);
         return buildCollectionReportRowsForCustomer(
           enrichCustomerForCollection(customer),
-          currentLoanEntries,
+          allCustomerEntries,
           {
             dayCenter,
             subCenter,
@@ -465,48 +445,23 @@ export default function CollectionReportPanel() {
     search,
     selectedEmployee,
     employees,
-    loansByCustomerId,
   ]);
 
   const stats = useMemo(() => {
-    const eligibleLoansByKey = new Map();
-    scopedCustomers.forEach((customer) => {
-      const customerId = String(customer.customerId || "");
-      const applicationId = String(customer.applicationId || customer.loanId || "");
-      if (customerId && applicationId) {
-        eligibleLoansByKey.set(`${customerId}::${applicationId}`, customer);
-      }
-    });
-
-    const displayedLoans = new Map();
-    reportRows.forEach((row) => {
-      const customerId = String(row.customerId || "");
-      const applicationId = String(row.applicationId || "");
-      const loan = eligibleLoansByKey.get(`${customerId}::${applicationId}`);
-      if (loan) displayedLoans.set(`${customerId}::${applicationId}`, loan);
-    });
+    const customerIds = new Set(reportRows.map((row) => row.customerId));
     let totalCollected = 0;
     let pendingCollection = 0;
 
-    displayedLoans.forEach((loan) => {
-      const customerId = String(loan.customerId || "");
-      const customerLoans = loansByCustomerId.get(customerId) || [];
-      const loanEntries = entriesForLoan(
-        loan,
-        customerLoans.length ? customerLoans : [loan],
-        entriesByCustomerId.get(customerId) || []
-      );
-
-      loanEntries.forEach((entry) => {
-        if (selectedEmployee && !employeeMatchesCollector(selectedEmployee, entry)) return;
-        const amount = Number(entry.amount || 0);
-        const approved = String(entry.approvalStatus || "").toLowerCase() === "approved";
-        if (approved) {
-          totalCollected += amount;
-        } else {
-          pendingCollection += amount;
-        }
-      });
+    entries.forEach((entry) => {
+      if (!customerIds.has(entry.customerId)) return;
+      if (selectedEmployee && !employeeMatchesCollector(selectedEmployee, entry)) return;
+      const amount = Number(entry.amount || 0);
+      const approved = String(entry.approvalStatus || "").toLowerCase() === "approved";
+      if (approved) {
+        totalCollected += amount;
+      } else {
+        pendingCollection += amount;
+      }
     });
 
     reportRows.forEach((row) => {
@@ -525,7 +480,7 @@ export default function CollectionReportPanel() {
       pendingCustomers,
       pendingCollection,
     };
-  }, [entriesByCustomerId, loansByCustomerId, reportRows, scopedCustomers, selectedEmployee]);
+  }, [entries, reportRows, selectedEmployee]);
 
   useEffect(() => {
     setSubCenterFilter("All");
@@ -559,10 +514,8 @@ export default function CollectionReportPanel() {
       const amount = Math.round(Number(incrementAmount || 0));
       if (amount <= 0) return;
 
-      const { customerId, applicationId } = parsePaidEntryKey(entryKey);
-      const customer = collectionEligibleCustomers.find(
-        (item) => String(item.customerId || "") === customerId && String(item.applicationId || item.loanId || "") === applicationId
-      );
+      const { customerId } = parsePaidEntryKey(entryKey);
+      const customer = customers.find((item) => item.customerId === customerId);
       if (!customer) return;
 
       const installmentDue = Number(customer.weeklyDue || customer.emiAmount || 0);
@@ -572,7 +525,6 @@ export default function CollectionReportPanel() {
       await recordApprovedCollectionEntry({
         customerId,
         customerName: customer.customerName,
-        applicationId: customer.applicationId || customer.loanId || "",
         amount,
         collectionStatus,
         collectorName: profile?.displayName || profile?.email || "Admin",
@@ -580,7 +532,7 @@ export default function CollectionReportPanel() {
         note: "Recorded from collection report",
       });
     },
-    [collectionEligibleCustomers, profile?.displayName, profile?.email, profile?.role, user?.uid]
+    [customers, profile?.displayName, profile?.email, profile?.role, user?.uid]
   );
 
   const commitPaidAmountEntry = useCallback(
@@ -603,7 +555,7 @@ export default function CollectionReportPanel() {
     commitPaidAmountEntry(entryKey);
     const nextRow = reportRows[rowIndex + 1];
     if (nextRow?.installmentNumber) {
-      const nextKey = makePaidEntryKey(nextRow.customerId, nextRow.installmentNumber, nextRow.applicationId);
+      const nextKey = makePaidEntryKey(nextRow.customerId, nextRow.installmentNumber);
       const nextInput = paidInputRefs.current[nextKey];
       nextInput?.focus();
       nextInput?.select();
@@ -1005,7 +957,7 @@ export default function CollectionReportPanel() {
                       if (column.input) {
                         const entryKey =
                           row.installmentNumber != null
-                            ? makePaidEntryKey(row.customerId, row.installmentNumber, row.applicationId)
+                            ? makePaidEntryKey(row.customerId, row.installmentNumber)
                             : "";
                         const draftValue = entryKey ? (paidState.drafts[entryKey] ?? "") : "";
 

@@ -12,12 +12,7 @@ import {
 } from "firebase/firestore";
 import { db } from "../firebase/config";
 import { normalizeText } from "../utils/customerValidation";
-import {
-  removeAccountsTransactionFromWallet,
-  removeSalaryFromWallet,
-  syncAccountsTransactionToWallet,
-  syncSalaryRecordToWallet,
-} from "./walletLedger";
+import { executeFinancialMutation } from "./financialFunctions.js";
 
 export const ACCOUNTS_TRANSACTIONS_COLLECTION = "accounts_transactions";
 export const ACCOUNTS_CATEGORIES_COLLECTION = "accounts_categories";
@@ -238,7 +233,7 @@ export async function deleteAccountsCategory(categoryId, actor) {
 
 export async function createAccountsTransaction(payload, actor) {
   const safeActor = normalizeActor(actor);
-  const transactionId = makeRecordId("TXN");
+  const transactionId = normalizeText(payload.transactionId || payload.idempotencyKey) || makeRecordId("TXN");
   const iso = nowIso();
   const amount = toNumber(payload.amount);
   if (normalizeText(payload.status) === "completed") {
@@ -265,8 +260,8 @@ export async function createAccountsTransaction(payload, actor) {
     submitted_at: iso,
     updated_local_at: iso,
   };
-  await setDoc(doc(db, ACCOUNTS_TRANSACTIONS_COLLECTION, transactionId), record);
-  await syncAccountsTransactionToWallet({ transactionId, ...record });
+  const { created_at: _createdAt, updated_at: _updatedAt, ...financialRecord } = record;
+  await executeFinancialMutation({ operation: "accountsTransaction", action: "create", id: transactionId, record: financialRecord });
   return { transactionId, ...record };
 }
 
@@ -293,19 +288,20 @@ export async function updateAccountsTransaction(transactionId, payload, actor) {
     updated_at: serverTimestamp(),
     updated_local_at: iso,
   };
-  await updateDoc(doc(db, ACCOUNTS_TRANSACTIONS_COLLECTION, transactionId), record);
-  await syncAccountsTransactionToWallet({ transaction_id: transactionId, ...record });
+  const { updated_at: _updatedAt, ...financialRecord } = record;
+  await executeFinancialMutation({ operation: "accountsTransaction", action: "update", id: transactionId, record: financialRecord });
+  return;
 }
 
 export async function deleteAccountsTransaction(transactionId, actor) {
   normalizeActor(actor);
-  await deleteDoc(doc(db, ACCOUNTS_TRANSACTIONS_COLLECTION, transactionId));
-  await removeAccountsTransactionFromWallet(transactionId);
+  await executeFinancialMutation({ operation: "accountsTransaction", action: "delete", id: transactionId });
+  return;
 }
 
 export async function createSalaryRecord(payload, actor) {
   const safeActor = normalizeActor(actor);
-  const salaryId = makeRecordId("SAL");
+  const salaryId = normalizeText(payload.salaryId || payload.idempotencyKey) || makeRecordId("SAL");
   const iso = nowIso();
   const basicSalary = toNumber(payload.basicSalary);
   const bonus = toNumber(payload.bonus);
@@ -334,20 +330,20 @@ export async function createSalaryRecord(payload, actor) {
     created_label: iso,
     updated_local_at: iso,
   };
-  await setDoc(doc(db, ACCOUNTS_SALARY_COLLECTION, salaryId), record);
-  await syncSalaryRecordToWallet({ salaryId, ...record });
+  const { created_at: _createdAt, updated_at: _updatedAt, ...financialRecord } = record;
+  await executeFinancialMutation({ operation: "salaryPayment", action: "create", id: salaryId, record: financialRecord });
   return { salaryId, ...record };
 }
 
 export async function updateSalaryRecord(salaryId, payload, actor) {
-  const safeActor = normalizeActor(actor);
+  normalizeActor(actor);
   const basicSalary = toNumber(payload.basicSalary);
   const bonus = toNumber(payload.bonus);
   const deduction = toNumber(payload.deduction);
   const finalSalary = Math.max(basicSalary + bonus - deduction, 0);
   validateSalaryPaymentDate(payload.paymentStatus, payload.paymentDate);
   validateSalaryMonthAlignment(payload.salaryMonth, payload.paymentStatus, payload.paymentDate);
-  await updateDoc(doc(db, ACCOUNTS_SALARY_COLLECTION, salaryId), {
+  const record = {
     employee_name: normalizeText(payload.employeeName),
     employee_id: normalizeText(payload.employeeId),
     employee_center: normalizeText(payload.employeeCenter),
@@ -362,22 +358,16 @@ export async function updateSalaryRecord(salaryId, payload, actor) {
     description: normalizeText(payload.description),
     updated_at: serverTimestamp(),
     updated_local_at: nowIso(),
-  });
-  await syncSalaryRecordToWallet({
-    salary_id: salaryId,
-    employee_name: normalizeText(payload.employeeName),
-    final_salary: finalSalary,
-    payment_status: normalizeText(payload.paymentStatus) || "pending",
-    payment_date: normalizeText(payload.paymentDate),
-    description: normalizeText(payload.description),
-    created_by_name: safeActor.name,
-  });
+  };
+  const { updated_at: _updatedAt, ...financialRecord } = record;
+  await executeFinancialMutation({ operation: "salaryPayment", action: "update", id: salaryId, record: financialRecord });
+  return;
 }
 
 export async function deleteSalaryRecord(salaryId, actor) {
   normalizeActor(actor);
-  await deleteDoc(doc(db, ACCOUNTS_SALARY_COLLECTION, salaryId));
-  await removeSalaryFromWallet(salaryId);
+  await executeFinancialMutation({ operation: "salaryPayment", action: "delete", id: salaryId });
+  return;
 }
 
 export async function saveAccountsReportSnapshot(payload, actor) {
